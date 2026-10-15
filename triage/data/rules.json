@@ -1,0 +1,268 @@
+{
+  "meta": {
+    "version": 1,
+    "status": "illustrative prototype rules, not clinically validated; needs review by clinicians"
+  },
+  "rules": [
+    {
+      "id": "loss_of_consciousness",
+      "severity": "critical",
+      "description": "Loss of consciousness",
+      "when": { "fact": "loss_of_consciousness" },
+      "reason_key": "reason_loss_of_consciousness",
+      "advice_key": "advice_unconscious"
+    },
+    {
+      "id": "stroke_signs_sudden",
+      "severity": "critical",
+      "description": "Face drooping, limb weakness or speech difficulty with sudden onset",
+      "when": {
+        "any": [
+          { "fact": "face_drooping", "onset": ["sudden"] },
+          { "fact": "limb_weakness", "onset": ["sudden"] },
+          { "fact": "speech_difficulty", "onset": ["sudden"] }
+        ]
+      },
+      "reason_key": "reason_stroke_signs_sudden",
+      "advice_key": "advice_stroke"
+    },
+    {
+      "id": "chest_pain_with_breathing_difficulty",
+      "severity": "critical",
+      "description": "Chest pain together with breathing difficulty",
+      "when": {
+        "all": [
+          { "fact": "chest_pain" },
+          { "fact": "breathing_difficulty" }
+        ]
+      },
+      "reason_key": "reason_chest_pain_with_breathing_difficulty",
+      "advice_key": "advice_chest_pain"
+    },
+    {
+      "id": "chest_pain_with_cold_sweat_or_radiation",
+      "severity": "critical",
+      "description": "Chest pain with cold sweat or pain spreading to the arm or jaw",
+      "when": {
+        "all": [
+          { "fact": "chest_pain" },
+          {
+            "any": [
+              { "fact": "cold_sweat" },
+              { "fact": "pain_spreading_arm_jaw" }
+            ]
+          }
+        ]
+      },
+      "reason_key": "reason_chest_pain_with_cold_sweat_or_radiation",
+      "advice_key": "advice_chest_pain"
+    },
+    {
+      "id": "severe_breathing_difficulty_or_bluish_lips",
+      "severity": "critical",
+      "description": "Severe breathing difficulty, or bluish lips",
+      "when": {
+        "any": [
+          { "fact": "breathing_difficulty", "severity": ["severe"] },
+          { "fact": "bluish_lips" }
+        ]
+      },
+      "reason_key": "reason_severe_breathing_difficulty_or_bluish_lips",
+      "advice_key": "advice_breathing"
+    },
+    {
+      "id": "heavy_bleeding",
+      "severity": "critical",
+      "description": "Heavy bleeding that does not stop",
+      "when": { "fact": "heavy_bleeding" },
+      "reason_key": "reason_heavy_bleeding",
+      "advice_key": "advice_bleeding"
+    },
+    {
+      "id": "seizure",
+      "severity": "critical",
+      "description": "Seizure",
+      "when": { "fact": "seizure" },
+      "reason_key": "reason_seizure",
+      "advice_key": "advice_seizure"
+    },
+    {
+      "id": "severe_allergic_reaction",
+      "severity": "critical",
+      "description": "Severe allergic reaction, or swelling of the face or throat",
+      "when": {
+        "any": [
+          { "fact": "severe_allergic_reaction" },
+          { "fact": "swelling_face_throat" }
+        ]
+      },
+      "reason_key": "reason_severe_allergic_reaction",
+      "advice_key": "advice_allergy"
+    },
+    {
+      "id": "major_trauma",
+      "severity": "critical",
+      "description": "Major trauma",
+      "when": { "fact": "major_trauma" },
+      "reason_key": "reason_major_trauma",
+      "advice_key": "advice_trauma"
+    },
+    {
+      "id": "fever_with_neck_stiffness_or_confusion",
+      "severity": "critical",
+      "description": "Fever with neck stiffness or confusion",
+      "when": {
+        "all": [
+          { "fact": "fever" },
+          {
+            "any": [
+              { "fact": "neck_stiffness" },
+              { "fact": "confusion" }
+            ]
+          }
+        ]
+      },
+      "reason_key": "reason_fever_with_neck_stiffness_or_confusion",
+      "advice_key": "advice_fever_neurological"
+    },
+    {
+      "id": "sudden_severe_headache",
+      "severity": "critical",
+      "description": "Sudden, severe headache (worst ever)",
+      "when": {
+        "fact": "headache",
+        "onset": ["sudden"],
+        "severity": ["severe"]
+      },
+      "reason_key": "reason_sudden_severe_headache",
+      "advice_key": "advice_headache"
+    },
+
+    {
+      "id": "chest_pain_any",
+      "severity": "high",
+      "description": "Chest pain, any other form",
+      "when": { "fact": "chest_pain" },
+      "reason_key": "reason_chest_pain_any"
+    },
+    {
+      "id": "fever_very_young_or_elderly",
+      "severity": "high",
+      "description": "Fever in a child under 2 or an adult 65 and over",
+      "when": {
+        "all": [
+          { "fact": "fever" },
+          {
+            "any": [
+              { "patient": { "age_max": 1 } },
+              { "patient": { "age_min": 65 } }
+            ]
+          }
+        ]
+      },
+      "reason_key": "reason_fever_very_young_or_elderly"
+    },
+    {
+      "id": "severe_abdominal_pain_or_gi_bleeding",
+      "severity": "high",
+      "description": "Severe abdominal pain, or blood in vomit or stool",
+      "when": {
+        "any": [
+          { "fact": "abdominal_pain", "severity": ["severe"] },
+          { "fact": "blood_in_vomit_or_stool" }
+        ]
+      },
+      "reason_key": "reason_severe_abdominal_pain_or_gi_bleeding"
+    },
+    {
+      "id": "headache_with_confusion_or_vision_change",
+      "severity": "high",
+      "description": "Headache with confusion or vision change",
+      "when": {
+        "all": [
+          { "fact": "headache" },
+          {
+            "any": [
+              { "fact": "confusion" },
+              { "fact": "vision_change" }
+            ]
+          }
+        ]
+      },
+      "reason_key": "reason_headache_with_confusion_or_vision_change"
+    },
+    {
+      "id": "persistent_vomiting_or_diarrhea_child_or_elderly",
+      "severity": "high",
+      "description": "Persistent vomiting or diarrhea (a day or more, or signs of dehydration) in a child of 12 or under or a patient 65 and over",
+      "when": {
+        "all": [
+          { "fact": "vomiting_or_diarrhea" },
+          {
+            "any": [
+              { "fact": "vomiting_or_diarrhea", "duration": ["1d_to_7d", "over_7d"] },
+              { "fact": "dehydration_signs" }
+            ]
+          },
+          {
+            "any": [
+              { "patient": { "age_max": 12 } },
+              { "patient": { "age_min": 65 } }
+            ]
+          }
+        ]
+      },
+      "reason_key": "reason_persistent_vomiting_or_diarrhea_child_or_elderly"
+    },
+    {
+      "id": "head_injury_on_blood_thinners",
+      "severity": "high",
+      "description": "Head injury while on blood thinners",
+      "when": {
+        "all": [
+          { "fact": "head_injury" },
+          { "patient": { "chronic_condition": "blood_thinners" } }
+        ]
+      },
+      "reason_key": "reason_head_injury_on_blood_thinners"
+    },
+
+    {
+      "id": "stroke_signs_any_onset",
+      "severity": "high",
+      "description": "Fallback: stroke sign with onset not known to be sudden",
+      "when": {
+        "any": [
+          { "fact": "face_drooping" },
+          { "fact": "limb_weakness" },
+          { "fact": "speech_difficulty" }
+        ]
+      },
+      "reason_key": "reason_stroke_signs_any_onset"
+    },
+    {
+      "id": "breathing_difficulty_any",
+      "severity": "high",
+      "description": "Fallback: breathing difficulty with severity not known to be severe",
+      "when": { "fact": "breathing_difficulty" },
+      "reason_key": "reason_breathing_difficulty_any"
+    },
+    {
+      "id": "headache_sudden_or_severe",
+      "severity": "high",
+      "description": "Fallback: headache that is sudden or severe, but not both known",
+      "when": {
+        "all": [
+          { "fact": "headache" },
+          {
+            "any": [
+              { "fact": "headache", "onset": ["sudden"] },
+              { "fact": "headache", "severity": ["severe"] }
+            ]
+          }
+        ]
+      },
+      "reason_key": "reason_headache_sudden_or_severe"
+    }
+  ]
+}

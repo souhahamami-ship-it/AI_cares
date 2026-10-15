@@ -16,7 +16,7 @@ If schema.py sits next to this file instead, change the import to:
 import pytest
 from pydantic import ValidationError
 
-from triage.schema import (
+from schema import (
     MAIN_COMPLAINTS,
     SUPPORTING_SIGNS,
     CaseState,
