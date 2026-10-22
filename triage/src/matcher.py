@@ -142,7 +142,12 @@ def _match_all(node: AllCondition, facts: dict[FactName, Fact], patient: Patient
 
     Remember: the node's children are in `node.all_`.
     """
-    raise NotImplementedError   # TODO: your turn
+    evidence: list[Fact] = []
+    for child in node.all_:
+        if (child_evidence := _evaluate(child, facts, patient)) is None:
+            return None
+        evidence.extend(child_evidence)
+    return evidence
 
 
 def _match_any(node: AnyCondition, facts: dict[FactName, Fact], patient: PatientInfo) -> list[Fact] | None:
@@ -153,7 +158,13 @@ def _match_any(node: AnyCondition, facts: dict[FactName, Fact], patient: Patient
 
     Remember: the node's children are in `node.any_`.
     """
-    raise NotImplementedError   # TODO: your turn
+    evidence: list[Fact] = []
+    matched = False
+    for child in node.any_:
+        if (child_evidence := _evaluate(child, facts, patient)) is not None:
+            matched = True
+            evidence.extend(child_evidence)
+    return evidence if matched else None
 
 
 def _dedupe(facts: list[Fact]) -> list[Fact]:
