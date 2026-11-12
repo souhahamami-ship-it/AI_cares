@@ -1,0 +1,90 @@
+{
+  "meta": {
+    "version": 1,
+    "status": "illustrative prototype checklists, not clinically validated; needs review by clinicians"
+  },
+  "checklists": [
+    {
+      "trigger": "chest_pain",
+      "items": [
+        { "fact": "breathing_difficulty", "priority": 1 },
+        { "fact": "cold_sweat", "priority": 2 },
+        { "fact": "pain_spreading_arm_jaw", "priority": 2 }
+      ]
+    },
+    {
+      "trigger": "breathing_difficulty",
+      "items": [
+        { "fact": "breathing_difficulty", "attribute": "severity", "priority": 1 },
+        { "fact": "bluish_lips", "priority": 1 },
+        { "fact": "chest_pain", "priority": 2 }
+      ]
+    },
+    {
+      "trigger": "headache",
+      "items": [
+        { "fact": "headache", "attribute": "onset", "priority": 1 },
+        { "fact": "headache", "attribute": "severity", "priority": 1 },
+        { "fact": "fever", "priority": 2 },
+        { "fact": "neck_stiffness", "priority": 2 },
+        { "fact": "confusion", "priority": 2 },
+        { "fact": "vision_change", "priority": 2 }
+      ]
+    },
+    {
+      "trigger": "fever",
+      "items": [
+        { "fact": "confusion", "priority": 1 },
+        { "fact": "neck_stiffness", "priority": 1 }
+      ]
+    },
+    {
+      "trigger": "abdominal_pain",
+      "items": [
+        { "fact": "abdominal_pain", "attribute": "severity", "priority": 1 },
+        { "fact": "blood_in_vomit_or_stool", "priority": 2 }
+      ]
+    },
+    {
+      "trigger": "vomiting_or_diarrhea",
+      "items": [
+        { "fact": "vomiting_or_diarrhea", "attribute": "duration", "priority": 1 },
+        { "fact": "dehydration_signs", "priority": 1 },
+        { "fact": "blood_in_vomit_or_stool", "priority": 2 }
+      ]
+    },
+    {
+      "trigger": "cough_or_cold",
+      "items": [
+        { "fact": "breathing_difficulty", "priority": 1 },
+        { "fact": "chest_pain", "priority": 2 },
+        { "fact": "fever", "priority": 2 }
+      ]
+    },
+    {
+      "trigger": "minor_injury_or_burn",
+      "items": [
+        { "fact": "heavy_bleeding", "priority": 1 },
+        { "fact": "head_injury", "priority": 1 }
+      ]
+    },
+    {
+      "trigger": "face_drooping",
+      "items": [
+        { "fact": "face_drooping", "attribute": "onset", "priority": 1 }
+      ]
+    },
+    {
+      "trigger": "limb_weakness",
+      "items": [
+        { "fact": "limb_weakness", "attribute": "onset", "priority": 1 }
+      ]
+    },
+    {
+      "trigger": "speech_difficulty",
+      "items": [
+        { "fact": "speech_difficulty", "attribute": "onset", "priority": 1 }
+      ]
+    }
+  ]
+}
