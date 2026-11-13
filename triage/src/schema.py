@@ -208,6 +208,7 @@ class CaseState(BaseModel):
     pending_question: PendingQuestion | None = None
     asked_questions: list[str] = Field(default_factory=list)   # question ids
     language: Language | None = None
+    intake_done: bool = False
 
     @property
     def questions_asked(self) -> int:
