@@ -1,0 +1,25 @@
+{
+  "meta": {
+    "version": 1,
+    "status": "illustrative prototype word lists, not reviewed by native speakers; Darija and Arabizi spellings especially need review"
+  },
+  "yes": [
+    "yes", "y", "yeah", "yep", "yup", "sure", "correct", "i do", "yes i do",
+    "oui", "ouais", "ouaip", "bien sur",
+    "ey", "eyh", "ih", "iyeh", "iyyeh", "ayeh", "ayyeh", "wah", "aywa", "aiwa", "ayoua", "na3am",
+    "نعم", "ايه", "إيه", "اي", "ايوه", "ايوا", "أيوه", "اجل", "أجل", "اه", "آه"
+  ],
+  "no": [
+    "no", "n", "nope", "nah", "i dont", "no i dont",
+    "non", "nan",
+    "la", "laa",
+    "لا", "لأ", "لاء", "كلا"
+  ],
+  "unsure": [
+    "maybe", "perhaps", "not sure", "im not sure", "i am not sure",
+    "i dont know", "dont know", "dunno", "idk",
+    "peut etre", "peut-être", "je ne sais pas", "je sais pas", "sais pas", "jsp", "pas sur",
+    "ma na3refch", "ma naarafch", "ma na3rafch", "manaarefch", "ma na3ref",
+    "لا اعرف", "لا أعرف", "ما نعرفش", "مانعرفش", "ما نعرف", "ماني عارف", "مش عارف", "ربما", "يمكن"
+  ]
+}

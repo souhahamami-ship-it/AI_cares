@@ -51,7 +51,10 @@ class Duration(str, Enum):
     D1_TO_7D = "1d_to_7d"
     OVER_7D = "over_7d"
     UNKNOWN = "unknown"
-
+class Attribute(str, Enum):
+    ONSET = "onset"
+    SEVERITY = "severity"
+    DURATION = "duration"
 
 class Experiencer(str, Enum):
     PATIENT = "patient"
@@ -192,7 +195,7 @@ class PendingQuestion(BaseModel):
     yes_status: Status = Status.PRESENT
     no_status: Status = Status.ABSENT
     asked_at_turn: int = Field(ge=0)
-
+    attribute: Attribute | None = None 
 
 class CaseState(BaseModel):
     """Everything the pipeline needs between two turns.

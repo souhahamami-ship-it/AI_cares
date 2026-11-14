@@ -37,12 +37,12 @@ question_id  Derived, not stored: "breathing_difficulty" for a presence
 
 import json
 from collections.abc import Sequence
-from enum import Enum
+
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from schema import MAIN_COMPLAINTS, Fact, FactName, Status
+from schema import MAIN_COMPLAINTS, Fact, FactName, Status, Attribute
 
 # data/ sits next to src/:   triage/src/checklists.py -> triage/data/checklists.json
 DEFAULT_CHECKLISTS_PATH = Path(__file__).resolve().parent.parent / "data" / "checklists.json"
@@ -56,11 +56,7 @@ REQUIRED_PRIORITY = 2
 # 1. Shape of a checklist
 # --------------------------------------------------------------------------
 
-class Attribute(str, Enum):
-    """The detail of a fact that an attribute question asks about."""
-    ONSET = "onset"
-    SEVERITY = "severity"
-    DURATION = "duration"
+
 
 
 class ChecklistItem(BaseModel):
