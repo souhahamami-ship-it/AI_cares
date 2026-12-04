@@ -1,0 +1,62 @@
+{
+  "meta": {
+    "version": 1,
+    "status": "DRAFT interface strings. English and French are drafts for review. Arabic (ar) and Tunisian Darija (darija) are machine-written drafts and MUST be reviewed by native speakers."
+  },
+  "strings": {
+    "app_title": {"en": "AI Health Helper", "fr": "Assistant santé IA", "ar": "مساعد الصحة بالذكاء الاصطناعي", "darija": "مساعد الصحة بالذكاء الاصطناعي"},
+    "tagline": {"en": "Describe what is happening. I will ask a few short questions and tell you how urgent it may be.", "fr": "Décrivez ce qui se passe. Je vous poserai quelques questions courtes et je vous dirai le degré d'urgence possible.", "ar": "صف ما يحدث. سأطرح بعض الأسئلة القصيرة وأخبرك بدرجة الاستعجال المحتملة.", "darija": "قول شنوّا صاير. نسألك شوية أسئلة قصيرة ونقلك قداش ممكن تكون الحالة مستعجلة."},
+    "banner": {"en": "Prototype, not a diagnosis. In a real emergency call 190.", "fr": "Prototype, pas un diagnostic. En cas d'urgence vitale, appelez le 190.", "ar": "نموذج تجريبي وليس تشخيصًا. في حالة الطوارئ الحقيقية اتصل بالرقم 190.", "darija": "نموذج تجريبي موش تشخيص. كان عندك حالة طارئة بالحق اتصل بالـ190."},
+    "privacy_local": {"en": "Nothing is saved. Your answers stay in memory during this conversation and are deleted when it ends.", "fr": "Rien n'est enregistré. Vos réponses restent en mémoire pendant la conversation et sont supprimées à la fin.", "ar": "لا يتم حفظ أي شيء. تبقى إجاباتك في الذاكرة أثناء المحادثة وتُحذف عند انتهائها.", "darija": "ما يتسجّل والو. إجاباتك تبقى في الذاكرة وقت المحادثة وتتفسخ كي تكمّل."},
+    "privacy_llm": {"en": "Your messages are read by an external AI service to understand them.", "fr": "Vos messages sont lus par un service d'IA externe pour être compris.", "ar": "تتم قراءة رسائلك بواسطة خدمة ذكاء اصطناعي خارجية لفهمها.", "darija": "رسائلك يقراهم خدمة ذكاء اصطناعي خارجية باش تفهمهم."},
+
+    "language": {"en": "Language", "fr": "Langue", "ar": "اللغة", "darija": "اللغة"},
+    "lang_auto": {"en": "Automatic", "fr": "Automatique", "ar": "تلقائي", "darija": "أوتوماتيك"},
+    "new_conversation": {"en": "New conversation", "fr": "Nouvelle conversation", "ar": "محادثة جديدة", "darija": "محادثة جديدة"},
+    "send": {"en": "Send", "fr": "Envoyer", "ar": "إرسال", "darija": "ابعث"},
+    "placeholder_first": {"en": "Describe what is happening…", "fr": "Décrivez ce qui se passe…", "ar": "صف ما يحدث…", "darija": "قول شنوّا صاير…"},
+    "placeholder_answer": {"en": "Type your answer…", "fr": "Écrivez votre réponse…", "ar": "اكتب إجابتك…", "darija": "اكتب جوابك…"},
+    "welcome": {"en": "Hello. Tell me in your own words what is happening. If someone else is sick, write about that person.", "fr": "Bonjour. Dites-moi avec vos mots ce qui se passe. Si c'est une autre personne qui est malade, parlez d'elle.", "ar": "مرحبًا. أخبرني بكلماتك الخاصة بما يحدث. إذا كان المريض شخصًا آخر فاكتب عنه.", "darija": "أهلا. قولي بكلامك شنوّا صاير. كان المريض واحد آخر، اكتب عليه."},
+    "typing": {"en": "Thinking…", "fr": "Je réfléchis…", "ar": "أفكّر…", "darija": "نفكّر…"},
+    "you": {"en": "You", "fr": "Vous", "ar": "أنت", "darija": "إنت"},
+    "assistant": {"en": "Assistant", "fr": "Assistant", "ar": "المساعد", "darija": "المساعد"},
+
+    "yes": {"en": "Yes", "fr": "Oui", "ar": "نعم", "darija": "إيه"},
+    "no": {"en": "No", "fr": "Non", "ar": "لا", "darija": "لا"},
+    "unsure": {"en": "I don't know", "fr": "Je ne sais pas", "ar": "لا أعرف", "darija": "ما نعرفش"},
+    "yes_word": {"en": "yes", "fr": "oui", "ar": "نعم", "darija": "ايه"},
+    "no_word": {"en": "no", "fr": "non", "ar": "لا", "darija": "لا"},
+    "unsure_word": {"en": "I don't know", "fr": "je ne sais pas", "ar": "لا أعرف", "darija": "ما نعرفش"},
+    "or_describe": {"en": "Or answer in your own words:", "fr": "Ou répondez avec vos mots :", "ar": "أو أجب بكلماتك:", "darija": "ولا جاوب بكلامك:"},
+
+    "intake_title": {"en": "A few quick questions about the patient", "fr": "Quelques questions rapides sur le patient", "ar": "بضعة أسئلة سريعة عن المريض", "darija": "شوية أسئلة سريعة على المريض"},
+    "intake_intro": {"en": "Leave a field empty if you do not know.", "fr": "Laissez vide si vous ne savez pas.", "ar": "اترك الحقل فارغًا إذا كنت لا تعرف.", "darija": "خلّي الخانة فارغة كان ما تعرفش."},
+    "age_label": {"en": "Age (years)", "fr": "Âge (années)", "ar": "العمر (بالسنوات)", "darija": "العمر (بالعام)"},
+    "age_hint": {"en": "Leave empty if unknown", "fr": "Laissez vide si inconnu", "ar": "اتركه فارغًا إذا كان غير معروف", "darija": "خلّيها فارغة كان ما تعرفش"},
+    "sex_label": {"en": "Sex", "fr": "Sexe", "ar": "الجنس", "darija": "الجنس"},
+    "sex_female": {"en": "Female", "fr": "Femme", "ar": "أنثى", "darija": "أنثى"},
+    "sex_male": {"en": "Male", "fr": "Homme", "ar": "ذكر", "darija": "ذكر"},
+    "sex_unknown": {"en": "Prefer not to say / I don't know", "fr": "Je préfère ne pas dire / je ne sais pas", "ar": "أفضّل عدم الذكر / لا أعرف", "darija": "نفضّل ما نقولش / ما نعرفش"},
+    "conditions_label": {"en": "Long-term conditions", "fr": "Maladies de longue durée", "ar": "الأمراض المزمنة", "darija": "الأمراض المزمنة"},
+    "cond_unknown": {"en": "I don't know", "fr": "Je ne sais pas", "ar": "لا أعرف", "darija": "ما نعرفش"},
+    "cond_none": {"en": "None", "fr": "Aucune", "ar": "لا يوجد", "darija": "والو"},
+    "cond_some": {"en": "Yes, among these:", "fr": "Oui, parmi celles-ci :", "ar": "نعم، من بين هذه:", "darija": "إيه، من بين هذوما:"},
+    "cond_diabetes": {"en": "Diabetes", "fr": "Diabète", "ar": "السكري", "darija": "السكر"},
+    "cond_high_blood_pressure": {"en": "High blood pressure", "fr": "Hypertension", "ar": "ارتفاع ضغط الدم", "darija": "الضغط"},
+    "cond_heart_disease": {"en": "Heart disease", "fr": "Maladie du cœur", "ar": "مرض القلب", "darija": "مرض القلب"},
+    "cond_lung_disease": {"en": "Asthma or lung disease", "fr": "Asthme ou maladie des poumons", "ar": "الربو أو مرض الرئة", "darija": "الربو ولا مرض الرئة"},
+    "cond_kidney_disease": {"en": "Kidney disease", "fr": "Maladie des reins", "ar": "مرض الكلى", "darija": "مرض الكلاوي"},
+    "cond_blood_thinners": {"en": "Blood thinners", "fr": "Anticoagulants", "ar": "مميّعات الدم", "darija": "دواء يسيّل الدم"},
+    "cond_other": {"en": "Other condition (optional)", "fr": "Autre maladie (facultatif)", "ar": "مرض آخر (اختياري)", "darija": "مرض آخر (اختياري)"},
+    "intake_submit": {"en": "Continue", "fr": "Continuer", "ar": "متابعة", "darija": "كمّل"},
+
+    "call_190": {"en": "Call 190 now", "fr": "Appeler le 190 maintenant", "ar": "اتصل بالرقم 190 الآن", "darija": "اتصل بالـ190 توّا"},
+    "call_hint": {"en": "Tap to call the emergency number from a phone.", "fr": "Appuyez pour appeler le numéro d'urgence depuis un téléphone.", "ar": "اضغط للاتصال برقم الطوارئ من الهاتف.", "darija": "اضغط باش تتصل برقم الطوارئ من التلفون."},
+    "finished": {"en": "This conversation is finished. Start a new one if needed.", "fr": "Cette conversation est terminée. Commencez-en une nouvelle si besoin.", "ar": "انتهت هذه المحادثة. ابدأ محادثة جديدة عند الحاجة.", "darija": "المحادثة كمّلت. ابدأ وحدة جديدة كان تحتاج."},
+    "error_network": {"en": "I could not reach the server. Please check your connection and try again.", "fr": "Je n'ai pas pu joindre le serveur. Vérifiez votre connexion et réessayez.", "ar": "تعذّر الوصول إلى الخادم. تحقق من اتصالك وحاول مرة أخرى.", "darija": "ما قدرناش نوصلو للسيرفر. شوف الكونيكسيون وعاود."},
+    "error_expired": {"en": "This conversation expired. Please start a new one.", "fr": "Cette conversation a expiré. Veuillez en commencer une nouvelle.", "ar": "انتهت صلاحية هذه المحادثة. يرجى بدء محادثة جديدة.", "darija": "المحادثة هذي وفات وقتها. ابدأ وحدة جديدة."},
+    "error_generic": {"en": "Something went wrong. Please try again.", "fr": "Un problème est survenu. Veuillez réessayer.", "ar": "حدث خطأ. يرجى المحاولة مرة أخرى.", "darija": "صار مشكل. عاود من جديد."},
+    "error_too_long": {"en": "Your message is too long. Please shorten it.", "fr": "Votre message est trop long. Veuillez le raccourcir.", "ar": "رسالتك طويلة جدًا. يرجى اختصارها.", "darija": "الرسالة طويلة برشا. قصّرها."},
+    "retry": {"en": "Try again", "fr": "Réessayer", "ar": "حاول مرة أخرى", "darija": "عاود"}
+  }
+}

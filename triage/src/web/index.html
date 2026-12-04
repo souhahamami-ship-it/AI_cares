@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AI Health Helper</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1 id="app-title">AI Health Helper</h1>
+      <p id="tagline" class="tagline"></p>
+    </div>
+    <div class="tools">
+      <label for="lang-select" id="lang-label">Language</label>
+      <select id="lang-select">
+        <option value="auto">Automatic</option>
+        <option value="en">English</option>
+        <option value="fr">Français</option>
+        <option value="ar">العربية</option>
+        <option value="darija">الدارجة التونسية</option>
+      </select>
+      <button id="new-btn" type="button" class="ghost">New conversation</button>
+    </div>
+  </header>
+
+  <p id="banner" class="banner" role="note"></p>
+
+  <main>
+    <section id="chat" class="chat" role="log" aria-live="polite" aria-relevant="additions"></section>
+    <section id="actions" class="actions"></section>
+    <form id="composer" class="composer" autocomplete="off">
+      <label for="input" class="sr-only">Message</label>
+      <textarea id="input" rows="2" maxlength="1000"></textarea>
+      <button id="send-btn" type="submit" class="primary">Send</button>
+    </form>
+    <p id="privacy" class="privacy"></p>
+  </main>
+
+  <noscript>
+    <p class="banner">This page needs JavaScript. / Cette page nécessite JavaScript.</p>
+  </noscript>
+  <script src="/static/app.js"></script>
+</body>
+</html>
