@@ -1,45 +1,42 @@
-#build the explanation
-"""Explanation builder (layer 1, step 10b): from a final decision to a screen.
+"""Deterministic explanation builder: formats a final triage `Decision` into localized output.
 
-What goes in:   a FINAL Decision (step 3)
-                the language (CaseState.language, may be None)
-                the Texts (texts.py)
-                the short-answer lookup (step 6), to skip bare "yes" / "no"
-What comes out: an Explanation: structured, already translated, no styling.
-                render_text(explanation) prints it as plain text.
+Inputs:
+    - A final `Decision` with an assigned `Level`
+    - Target `Language` (defaults to `DEFAULT_LANGUAGE` when `None`)
+    - Localized template dictionary (`Texts`)
+    - Short-answer lookup table (`dict[str, Answer]`), used to filter bare "yes"/"no" quotes
 
-No LLM is involved: only fixed, reviewed text. Step 14 may rewrite the result
-later, and step 11 will check that rewrite against THIS text, so this is also
-the fallback that is always safe to show.
+Outputs:
+    - `Explanation`: structured, translated output independent of UI styling
+    - `render_text(explanation)`: plain-text formatter for CLI and testing
 
-The screens (headings are translated; "->" shows where the text comes from):
+This module uses only pre-reviewed, deterministic templates—no LLM is involved—ensuring
+patient-facing guidance remains safe, auditable, and non-diagnostic.
 
-  EMERGENCY  title_emergency
-             Why             the reason of up to 2 critical rules
-             What was reported   the patient's own words (quotes)
-             What to do now  5 universal steps + up to 2 advice lines (numbered)
-             Tell the operator at once if   3 lines
-  HIGH       title_high
-             Why             the reason of up to 2 high rules, OR the honest
-                             "not enough information" sentence
-             What was reported   quotes (rule-based HIGH only)
-             What to do now  3 steps (numbered)
-             Call 190 now if     5 lines
-  LOW        title_low
-             Why             2 fixed lines ("no warning signs", "not a proof")
-             What to do now  4 self-care lines
-             Call 190 now if     5 lines
-  every screen ends with the disclaimer.
+Screen layout by triage level:
+    EMERGENCY  title_emergency
+               Why                  Reasons from up to 2 matched critical rules
+               What was reported    Verbatim patient quotes supporting matched rules
+               What to do now       5 standard emergency steps + up to 2 rule-specific actions (numbered)
+               Tell the operator    3 escalation prompts
+    HIGH       title_high
+               Why                  Reasons from up to 2 matched high rules, or insufficient-info notice
+               What was reported    Verbatim patient quotes (rule-triggered HIGH only)
+               What to do now       3 action steps (numbered)
+               Call 190 now if      5 red-flag warning signs
+    LOW        title_low
+               Why                  2 baseline reassurance/caveat lines
+               What to do now       4 self-care steps
+               Call 190 now if      5 red-flag warning signs
+    All screens conclude with the standard medical disclaimer.
 
-Decisions behind this file
---------------------------
-1. A result is only built from a FINAL decision that has a level.
-2. At most MAX_REASONS reasons and MAX_ADVICE advice lines, in rule-file
-   order, without duplicates (two chest-pain rules share one advice key).
-3. Quotes are the patient's own words, taken from the evidence of the rules
-   that fired. Duplicates are removed, at most MAX_QUOTES are kept. A bare
-   short answer ("yes", "non", "la") is NOT a useful quote, so it is skipped.
-4. Texts are neutral ("the patient") and never diagnose.
+Design decisions:
+1. Requires a terminal `Decision` (`final=True` and `level is not None`).
+2. Caps reasons at `MAX_REASONS` and rule-specific advice at `MAX_ADVICE` in rule order,
+   deduplicating shared keys across rules.
+3. Extracts up to `MAX_QUOTES` unique verbatim evidence strings from matched rules,
+   filtering out bare short answers ("yes", "non", "la") that lack standalone context.
+4. Uses neutral, third-person phrasing ("the patient") and never states a diagnosis.
 """
 
 from collections.abc import Iterable
@@ -75,15 +72,16 @@ MAX_QUOTES = 4
 
 
 # --------------------------------------------------------------------------
-# The result and the renderer (complete)
+# Data models and plain-text renderer
 # --------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class Section:
-    """A heading and its lines, already translated.
+    """A localized heading and its associated lines.
 
-    numbered : show "1. 2. 3." instead of bullets
-    quoted   : the lines are the patient's own words (shown between quotes)
+    Attributes:
+        numbered: Format lines as `1. 2. 3.` instead of bullet points.
+        quoted: Wrap each line in quotation marks (used for patient evidence).
     """
 
     heading: str
@@ -96,14 +94,14 @@ class Section:
 class Explanation:
     level: Level
     language: Language
-    level_label: str       # the translated level name ("EMERGENCY", "URGENCE VITALE"...)
+    level_label: str  # Localized level label (e.g., "EMERGENCY", "URGENCE VITALE")
     title: str
     sections: tuple[Section, ...]
     disclaimer: str
 
 
 def render_text(explanation: Explanation) -> str:
-    """Plain text, for a first interface and for tests."""
+    """Render an `Explanation` as plain text."""
     out = [explanation.title, ""]
     for section in explanation.sections:
         out.append(section.heading)
@@ -117,26 +115,16 @@ def render_text(explanation: Explanation) -> str:
 
 
 def _unique(items: Iterable[str]) -> list[str]:
-    """Remove repeats, keep the first of each, keep the order (complete)."""
+    """Deduplicate items while preserving insertion order."""
     return list(dict.fromkeys(items))
 
 
 # --------------------------------------------------------------------------
-# YOUR PART
-#    Pure functions: never modify the arguments.
+# Section builders
 # --------------------------------------------------------------------------
 
 def _reason_keys(decision: Decision) -> list[str]:
-    """The text keys for the "Why" section of an EMERGENCY or HIGH result.
-
-      - decision.reason is Reason.INSUFFICIENT_INFORMATION -> [INSUFFICIENT_KEY]
-        (the honest sentence: it never invents a reason)
-      - otherwise: the reason_key of each match in decision.matches, in order,
-        without duplicates, at most MAX_REASONS.
-
-    Each item of decision.matches is a RuleMatch: match.rule.reason_key.
-    Hint: _unique(...) then a slice [:MAX_REASONS].
-    """
+    """Return up to `MAX_REASONS` unique template keys explaining an EMERGENCY or HIGH decision."""
     if decision.reason == Reason.INSUFFICIENT_INFORMATION:
         return [INSUFFICIENT_KEY]
     keys = [match.rule.reason_key for match in decision.matches]
@@ -144,12 +132,7 @@ def _reason_keys(decision: Decision) -> list[str]:
 
 
 def _advice_keys(decision: Decision) -> list[str]:
-    """The advice keys for the "What to do now" section of an EMERGENCY.
-
-    The advice_key of each match (match.rule.advice_key), in order, skipping
-    None, without duplicates, at most MAX_ADVICE.
-    (Only critical rules have one. For any other level this returns [].)
-    """
+    """Return up to `MAX_ADVICE` unique rule-specific action keys (critical rules only)."""
     keys = [
         match.rule.advice_key
         for match in decision.matches
@@ -159,16 +142,7 @@ def _advice_keys(decision: Decision) -> list[str]:
 
 
 def _quotes(decision: Decision, lookup: dict[str, Answer]) -> tuple[str, ...]:
-    """The patient's own words behind the decision.
-
-    For each match in decision.matches, for each fact in match.evidence
-    (a RuleMatch holds .evidence, a tuple of Facts), in order:
-      - text = fact.evidence.strip()
-      - skip it if classify(text, lookup) is not None (a bare yes / no / "I
-        don't know" says nothing to the reader)
-      - skip it if the same text was already kept
-    Stop at MAX_QUOTES. Return a tuple.
-    """
+    """Extract up to `MAX_QUOTES` unique verbatim evidence quotes, excluding bare short answers."""
     quotes: list[str] = []
     for match in decision.matches:
         for fact in match.evidence:
@@ -190,83 +164,58 @@ def build_explanation(
     texts: Texts,
     lookup: dict[str, Answer],
 ) -> Explanation:
-    """Build the screen for a final decision.
-
-    Raise ValueError if decision.level is None or decision.final is False.
-
-    Then:
-      lang = language or DEFAULT_LANGUAGE
-      t(key) = get_text(texts, key, lang)
-
-    Sections, in this order (see the module docstring):
-      1. WHY:   heading HEADING_WHY.
-                LOW -> the lines are LOW_WHY_KEYS.
-                otherwise -> the lines are _reason_keys(decision).
-      2. REPORTED: only if _quotes(decision, lookup) is not empty:
-                Section(t(HEADING_REPORTED), quotes, quoted=True).
-                (A LOW decision has no matches, so it has none.)
-      3. STEPS: heading HEADING_STEPS, numbered for EMERGENCY and HIGH
-                (not for LOW):
-                EMERGENCY -> EMERGENCY_STEP_KEYS + _advice_keys(decision)
-                HIGH      -> HIGH_STEP_KEYS
-                LOW       -> LOW_STEP_KEYS
-      4. WARNINGS:
-                EMERGENCY -> heading HEADING_TELL_OPERATOR, lines OPERATOR_IF_KEYS
-                HIGH, LOW -> heading HEADING_CALL_IF, lines CALL_IF_KEYS
-    Finally:
-      Explanation(level=decision.level, language=lang,
-                  level_label=t(LEVEL_KEYS[level]), title=t(TITLE_KEYS[level]),
-                  sections=tuple(sections), disclaimer=t(DISCLAIMER_KEY))
-
-    Hint: write a tiny helper inside the function that turns a list of keys
-    into a tuple of translated lines:  lines = lambda keys: tuple(t(k) for k in keys)
-    """
+    """Construct a localized `Explanation` from a terminal `Decision`."""
     if decision.level is None or not decision.final:
         raise ValueError("Decision must be final and have a level.")
+
     lang = language or DEFAULT_LANGUAGE
-    t = lambda key: get_text(texts, key, lang)
+
+    def translate(keys: Iterable[str]) -> tuple[str, ...]:
+        return tuple(get_text(texts, key, lang) for key in keys)
 
     sections: list[Section] = []
 
-    # 1. WHY section
-    if decision.level == Level.LOW:
-        why_lines = tuple(t(k) for k in LOW_WHY_KEYS)
-    else:
-        why_lines = tuple(t(k) for k in _reason_keys(decision))
-    sections.append(Section(heading=t(HEADING_WHY), lines=why_lines))
+    # 1. Rationale ("Why")
+    why_keys = LOW_WHY_KEYS if decision.level == Level.LOW else _reason_keys(decision)
+    sections.append(Section(heading=get_text(texts, HEADING_WHY, lang), lines=translate(why_keys)))
 
-    # 2. REPORTED section (only if there are quotes)
+    # 2. Patient evidence ("What was reported")
     quotes = _quotes(decision, lookup)
     if quotes:
-        sections.append(Section(heading=t(HEADING_REPORTED), lines=quotes, quoted=True))
+        sections.append(Section(heading=get_text(texts, HEADING_REPORTED, lang), lines=quotes, quoted=True))
 
-    # 3. STEPS section
+    # 3. Recommended actions ("What to do now")
     if decision.level == Level.EMERGENCY:
         steps_keys = EMERGENCY_STEP_KEYS + tuple(_advice_keys(decision))
         numbered = True
     elif decision.level == Level.HIGH:
         steps_keys = HIGH_STEP_KEYS
         numbered = True
-    else:  # Level.LOW
+    else:
         steps_keys = LOW_STEP_KEYS
         numbered = False
-    steps_lines = tuple(t(k) for k in steps_keys)
-    sections.append(Section(heading=t(HEADING_STEPS), lines=steps_lines, numbered=numbered))
+    sections.append(
+        Section(
+            heading=get_text(texts, HEADING_STEPS, lang),
+            lines=translate(steps_keys),
+            numbered=numbered,
+        )
+    )
 
-    # 4. WARNINGS section
+    # 4. Escalation warning signs
     if decision.level == Level.EMERGENCY:
-        warnings_heading = t(HEADING_TELL_OPERATOR)
-        warnings_lines = tuple(t(k) for k in OPERATOR_IF_KEYS)
-    else:  # HIGH or LOW
-        warnings_heading = t(HEADING_CALL_IF)
-        warnings_lines = tuple(t(k) for k in CALL_IF_KEYS)
-    sections.append(Section(heading=warnings_heading, lines=warnings_lines))
+        warnings_heading = get_text(texts, HEADING_TELL_OPERATOR, lang)
+        warnings_keys = OPERATOR_IF_KEYS
+    else:
+        warnings_heading = get_text(texts, HEADING_CALL_IF, lang)
+        warnings_keys = CALL_IF_KEYS
+    sections.append(Section(heading=warnings_heading, lines=translate(warnings_keys)))
 
     return Explanation(
         level=decision.level,
         language=lang,
-        level_label=t(LEVEL_KEYS[decision.level]),
-        title=t(TITLE_KEYS[decision.level]),
+        level_label=get_text(texts, LEVEL_KEYS[decision.level], lang),
+        title=get_text(texts, TITLE_KEYS[decision.level], lang),
         sections=tuple(sections),
-        disclaimer=t(DISCLAIMER_KEY),
+        disclaimer=get_text(texts, DISCLAIMER_KEY, lang),
     )

@@ -1,28 +1,24 @@
-"""Matcher (layer 1, step 2c): which rules fire for this patient, and why.
+"""Rule matcher: evaluates clinical rules against resolved patient facts and demographics.
 
-What goes in:   a RuleSet (from rules.py)
-                the effective facts (from effective_facts.py): one Fact per name
-                the PatientInfo (from schema.py)
-What comes out: one RuleMatch per rule that fired, each with the facts that made
-                it true (the evidence the explanation will quote later).
+Inputs:
+    - `RuleSet` loaded from `data/rules.json`
+    - Resolved patient facts (`dict[FactName, Fact]` from `effective_facts.py`)
+    - Patient demographics and history (`PatientInfo`)
 
-The matcher does NOT choose the level. It only reports which rules fired.
-Matching is STRICT: a limit only matches a KNOWN value, and an unknown age or
-unknown chronic conditions never match a patient limit.
+Output:
+    - A list of `RuleMatch` objects in rule-file order, each pairing a matched `Rule`
+      with the deduplicated tuple of `Fact` records that satisfied it.
 
-The central idea
-----------------
-Every condition node is evaluated by one function that answers two questions at
-once:
-    - did this node match?
-    - if so, which facts made it match?
-It returns None for "no match", or a list of facts for "match" (the list may be
-EMPTY: a patient condition can match with no fact behind it).
+This module reports which rules fire without assigning a triage level. Matching is strict:
+constraints only match known values, so unknown ages, sexes, or chronic conditions never
+satisfy a patient demographic threshold.
 
-    None   means  NO MATCH
-    []     means  MATCH, but no fact to quote
-These are different! Never test the result with `if not result:`, because an
-empty list is falsy. Test `result is None`.
+Evaluation convention:
+    Every condition evaluator returns `list[Fact] | None`:
+    - `None` -> condition did not match
+    - `[]`   -> condition matched without fact-level evidence (e.g., `PatientCondition`)
+    - `[...]` -> condition matched with supporting `Fact` evidence
+    Callers must explicitly test `result is None` rather than truthiness.
 """
 
 from dataclasses import dataclass
@@ -41,10 +37,10 @@ from schema import Fact, FactName, PatientInfo
 
 @dataclass(frozen=True)
 class RuleMatch:
-    """One rule that fired, with the facts that made it fire."""
+    """A matched clinical rule paired with the unique facts that satisfied its conditions."""
 
     rule: Rule
-    evidence: tuple[Fact, ...]  # the facts that made it fire, in first-seen order
+    evidence: tuple[Fact, ...]
 
 
 def match_rules(
@@ -52,14 +48,7 @@ def match_rules(
     facts: dict[FactName, Fact],
     patient: PatientInfo,
 ) -> list[RuleMatch]:
-    """Return a RuleMatch for every rule that fires, in the order of the file.
-
-    - For each rule, evaluate its `when` condition.
-    - Rules that do not match are left out.
-    - The evidence of a match has no duplicates (the same fact can satisfy
-      several leaves of one rule, but is listed once, in first-seen order).
-    - Never modify the arguments.
-    """
+    """Evaluate all rules in `ruleset` and return a `RuleMatch` for each rule that fires."""
     return [
         RuleMatch(rule, tuple(_dedupe(evidence)))
         for rule in ruleset.rules
@@ -72,11 +61,7 @@ def _evaluate(
     facts: dict[FactName, Fact],
     patient: PatientInfo,
 ) -> list[Fact] | None:
-    """Evaluate any condition node. None = no match, a list = match + evidence.
-
-    Look at the type of the node (isinstance) and hand it to the matching
-    function below. Raise TypeError for a node type you do not know.
-    """
+    """Recursively evaluate a condition AST node, returning supporting facts or `None`."""
     if isinstance(node, FactCondition):
         return _match_fact(node, facts)
     if isinstance(node, PatientCondition):
@@ -89,16 +74,7 @@ def _evaluate(
 
 
 def _match_fact(node: FactCondition, facts: dict[FactName, Fact]) -> list[Fact] | None:
-    """A fact leaf.
-
-    No match if: the patient has no fact with this name, or its status is not
-    the status the rule requires, or one of the given limits (onset, severity,
-    duration) does not contain the fact's value.
-    On a match the evidence is that one fact: [fact].
-
-    Strict matching falls out naturally: a limit like ["sudden"] simply does
-    not contain "unknown".
-    """
+    """Match a symptom/sign leaf constraint against resolved patient facts."""
     if (fact := facts.get(node.fact)) is None:
         return None
     if fact.status != node.status:
@@ -113,16 +89,8 @@ def _match_fact(node: FactCondition, facts: dict[FactName, Fact]) -> list[Fact] 
 
 
 def _match_patient(node: PatientCondition, patient: PatientInfo) -> list[Fact] | None:
-    """A patient leaf. Every limit that is set must hold.
-
-    - age_min and age_max are inclusive.
-    - If any age limit is set and the age is unknown (None), no match.
-    - sex must be equal. (An unknown sex never equals female or male.)
-    - chronic_condition must be IN the patient's list. If the list is None
-      (not asked yet) or the condition is not in it, no match.
-    On a match return [] (a match with nothing to quote), not None.
-    """
-    limits = node.patient   # the limits live one level down: node.patient.age_min
+    """Match demographic and chronic-condition constraints (inclusive age bounds; unknown never matches)."""
+    limits = node.patient
     if limits.age_min is not None:
         if patient.age is None or patient.age < limits.age_min:
             return None
@@ -137,11 +105,12 @@ def _match_patient(node: PatientCondition, patient: PatientInfo) -> list[Fact] |
     return []
 
 
-def _match_all(node: AllCondition, facts: dict[FactName, Fact], patient: PatientInfo) -> list[Fact] | None:
-    """Every child must match. Evidence = the children's evidence, in order.
-
-    Remember: the node's children are in `node.all_`.
-    """
+def _match_all(
+    node: AllCondition,
+    facts: dict[FactName, Fact],
+    patient: PatientInfo,
+) -> list[Fact] | None:
+    """Evaluate a logical AND node; returns combined child evidence if all children match."""
     evidence: list[Fact] = []
     for child in node.all_:
         if (child_evidence := _evaluate(child, facts, patient)) is None:
@@ -150,14 +119,12 @@ def _match_all(node: AllCondition, facts: dict[FactName, Fact], patient: Patient
     return evidence
 
 
-def _match_any(node: AnyCondition, facts: dict[FactName, Fact], patient: PatientInfo) -> list[Fact] | None:
-    """At least one child must match.
-
-    Evidence = the evidence of EVERY child that matched (not only the first),
-    and nothing from the children that did not match.
-
-    Remember: the node's children are in `node.any_`.
-    """
+def _match_any(
+    node: AnyCondition,
+    facts: dict[FactName, Fact],
+    patient: PatientInfo,
+) -> list[Fact] | None:
+    """Evaluate a logical OR node; returns combined evidence from all matching children."""
     evidence: list[Fact] = []
     matched = False
     for child in node.any_:
@@ -168,7 +135,7 @@ def _match_any(node: AnyCondition, facts: dict[FactName, Fact], patient: Patient
 
 
 def _dedupe(facts: list[Fact]) -> list[Fact]:
-    """Remove repeated facts, keeping the first occurrence of each, in order."""
+    """Deduplicate facts by `FactName`, preserving first-seen order."""
     seen = set()
     unique_facts = []
     for fact in facts:

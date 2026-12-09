@@ -1,33 +1,29 @@
-"""Texts (layer 1, step 10a): every sentence a patient can see, as DATA.
+"""Localized template registry and content validation for patient-facing text.
 
-What goes in:   data/texts.json  (one entry per key, one text per language)
-What comes out: get_text(texts, key, language) -> the sentence
-                missing_keys(...)              -> every key the system needs
-                                                  that has no text yet
+Inputs:
+    - `data/text.json`: key -> `{language_code: sentence}` mapping
+    - Validated `RuleSet` and `ChecklistSet` for completeness verification
 
-Why the texts are data (like the rules):
-  - clinicians and native speakers can review and fix them without reading Python;
-  - a test can PROVE that nothing is missing: adding a rule without a reason
-    text, or a checklist item without a question text, fails a test instead of
-    crashing in front of a patient.
+Outputs:
+    - `get_text(texts, key, language)`: resolves a localized sentence (defaulting to `DEFAULT_LANGUAGE`)
+    - `missing_keys(texts, ruleset, checklists)`: identifies any referenced template keys lacking translations
 
-Where the keys come from:
-  - rules.json       reason_key (every rule) and advice_key (critical rules)
-  - checklists       question_<id> for every item, plus question_open and
-                     question_open_again   (all_question_keys, step 7)
-  - this file        the FIXED keys below: titles, headings, the universal
-                     emergency steps, the HIGH and LOW templates, the disclaimer
+Separating copy from Python logic allows clinicians and native speakers to review and refine
+phrasing across languages independently, while automated tests enforce 100% key coverage at build time.
 
-Decisions behind this file
---------------------------
-1. All four languages from the start (en, fr, ar, darija). Arabic and Darija
-   are DRAFTS that need native review; the file's meta says so.
-2. When the language is unknown, DEFAULT_LANGUAGE is used.
-3. Neutral wording: "the patient" (for someone typing about themselves and for
-   someone typing about another person).
-4. No diagnoses, no medication names or doses in any text (see
-   find_forbidden, which step 11 will reuse to check LLM rewrites).
-5. Every question is worded so that "yes" means the symptom is there.
+Key sources:
+    - `rules.json`      `reason_key` (all rules) and `advice_key` (critical rules)
+    - `checklists.json` `question_<id>` for all checklist items, plus `question_open` / `question_open_again`
+    - `FIXED_KEYS`      Titles, section headings, standard action steps, escalation warnings, and disclaimer
+
+Design decisions:
+1. Full multilingual coverage: every key must define non-empty text across all supported
+   languages (`en`, `fr`, `ar`, `darija`), validated at load time.
+2. Safe language fallback: when conversation language is `None`, falls back to `DEFAULT_LANGUAGE`.
+3. Neutral, non-diagnostic phrasing: templates refer to "the patient" and avoid diagnoses,
+   medication names, or dosages (enforced via `find_forbidden`, also reused by `guardrails.py`).
+4. Affirmative question alignment: every checklist question is phrased so "yes" indicates
+   symptom presence.
 """
 
 import json
@@ -42,14 +38,13 @@ from questions import all_question_keys
 from rules import RuleSet
 from schema import Language
 
-# data/ sits next to src/:   triage/src/texts.py -> triage/data/text.json
 DEFAULT_TEXTS_PATH = Path(__file__).resolve().parent.parent / "data" / "text.json"
 
-DEFAULT_LANGUAGE = Language.FR      # used when the conversation language is unknown
+DEFAULT_LANGUAGE = Language.FR
 
 
 # --------------------------------------------------------------------------
-# The FIXED keys (complete). The explanation builder (step 10b) uses them.
+# Fixed template keys
 # --------------------------------------------------------------------------
 
 LEVEL_KEYS = {
@@ -84,15 +79,28 @@ INSUFFICIENT_KEY = "reason_insufficient_information"
 DISCLAIMER_KEY = "disclaimer"
 
 FIXED_KEYS = frozenset(
-    {*LEVEL_KEYS.values(), *TITLE_KEYS.values(),
-     HEADING_WHY, HEADING_REPORTED, HEADING_STEPS, HEADING_CALL_IF, HEADING_TELL_OPERATOR,
-     *EMERGENCY_STEP_KEYS, *OPERATOR_IF_KEYS, *HIGH_STEP_KEYS, *CALL_IF_KEYS,
-     *LOW_WHY_KEYS, *LOW_STEP_KEYS, INSUFFICIENT_KEY, DISCLAIMER_KEY}
+    {
+        *LEVEL_KEYS.values(),
+        *TITLE_KEYS.values(),
+        HEADING_WHY,
+        HEADING_REPORTED,
+        HEADING_STEPS,
+        HEADING_CALL_IF,
+        HEADING_TELL_OPERATOR,
+        *EMERGENCY_STEP_KEYS,
+        *OPERATOR_IF_KEYS,
+        *HIGH_STEP_KEYS,
+        *CALL_IF_KEYS,
+        *LOW_WHY_KEYS,
+        *LOW_STEP_KEYS,
+        INSUFFICIENT_KEY,
+        DISCLAIMER_KEY,
+    }
 )
 
 
 # --------------------------------------------------------------------------
-# The file (complete)
+# Schema and loader
 # --------------------------------------------------------------------------
 
 class TextsMeta(BaseModel):
@@ -103,7 +111,8 @@ class TextsMeta(BaseModel):
 
 
 class Texts(BaseModel):
-    """The shape of texts.json:  texts[key][language code] = sentence."""
+    """Schema for `data/text.json`: maps `key -> {language_code: sentence}`."""
+
     model_config = ConfigDict(extra="forbid")
 
     meta: TextsMeta
@@ -122,19 +131,14 @@ class Texts(BaseModel):
 
 
 def load_texts(path: Path | str = DEFAULT_TEXTS_PATH) -> Texts:
-    """Read and validate the texts file. Raises on any problem.
-
-    - missing file          -> FileNotFoundError
-    - broken JSON           -> json.JSONDecodeError
-    - a language missing, or an empty text -> pydantic.ValidationError
-    """
+    """Load and validate the localized template registry JSON file."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return Texts.model_validate(raw)
 
 
 # --------------------------------------------------------------------------
-# Forbidden content (complete). Step 11 reuses this to check LLM rewrites.
+# Forbidden medication and dosage screening
 # --------------------------------------------------------------------------
 
 FORBIDDEN_TERMS = (
@@ -149,7 +153,7 @@ _DOSE = re.compile(r"\d+\s?(mg|ml|g|mcg|µg)\b", re.IGNORECASE)
 
 
 def find_forbidden(text: str) -> list[str]:
-    """The medication names and doses found in `text` (empty list = clean)."""
+    """Return any medication names or dosage expressions found in `text` (empty list if clean)."""
     lowered = text.lower()
     found = [term for term in FORBIDDEN_TERMS if term in lowered]
     found.extend(match.group(0) for match in _DOSE.finditer(text))
@@ -157,51 +161,27 @@ def find_forbidden(text: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------
-# YOUR PART
-#    Pure functions: never modify the arguments.
+# Key resolution and completeness checks
 # --------------------------------------------------------------------------
 
 def required_keys(ruleset: RuleSet, checklists: ChecklistSet) -> set[str]:
-    """Every key the system can ever ask for.
-
-    Start from FIXED_KEYS, then add:
-      - for each rule: its reason_key, and its advice_key if it has one
-        (only critical rules do; it is None for the others);
-      - all_question_keys(checklists).
-
-    Hint: a set removes duplicates for free (two rules share advice_chest_pain).
-    """
-    s = set(FIXED_KEYS)
+    """Return the complete set of template keys required by fixed screens, rules, and checklists."""
+    keys = set(FIXED_KEYS)
     for rule in ruleset.rules:
-        s.add(rule.reason_key)
+        keys.add(rule.reason_key)
         if rule.advice_key is not None:
-            s.add(rule.advice_key)
-    s.update(all_question_keys(checklists))
-    return s
+            keys.add(rule.advice_key)
+    keys.update(all_question_keys(checklists))
+    return keys
+
 
 def missing_keys(texts: Texts, ruleset: RuleSet, checklists: ChecklistSet) -> list[str]:
-    """The required keys that have no entry in the texts file, SORTED.
+    """Return a sorted list of required template keys missing from `texts`."""
+    return sorted(required_keys(ruleset, checklists) - set(texts.texts))
 
-    An empty list means the texts are complete. (A test will require it.)
-
-    Hint: set difference, then sorted().
-    """
-    required = required_keys(ruleset, checklists)
-    present = set(texts.texts)
-    missing = required - present
-    return sorted(missing)
 
 def get_text(texts: Texts, key: str, language: Language | None) -> str:
-    """The sentence for `key` in `language`.
-
-      - language None -> DEFAULT_LANGUAGE
-      - an unknown key raises KeyError. Do NOT hide it with a default text:
-        a wrong key is a bug that must show.
-    Because load_texts guarantees every key has every language, there is no
-    other fallback to write.
-
-    Hint: texts.texts[key][language.value]
-    """
+    """Return the localized sentence for `key` in `language` (or `DEFAULT_LANGUAGE` if `None`)."""
     if language is None:
         language = DEFAULT_LANGUAGE
     return texts.texts[key][language.value]

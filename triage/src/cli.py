@@ -1,36 +1,28 @@
-"""Command-line chat (layer 1, step 15): run the whole system by typing.
+"""Command-line interface for running interactive triage conversations.
 
-    python cli.py                  a normal conversation
-    python cli.py --debug          also print what every step decided
-    python cli.py --lang darija    force the language of the final screen
-                                   (en, fr, ar, darija)
-    python cli.py --llm groq       read the free text with Groq instead of the
-                                   keyword stand-in (needs GROQ_API_KEY and
-                                   `pip install groq`); --model and --mode
-                                   (strict, best_effort, json_object) tune it
+Usage:
+    python cli.py                  Run an interactive session
+    python cli.py --debug          Print step-by-step decision and state diagnostics
+    python cli.py --lang darija    Force output language (en, fr, ar, darija)
+    python cli.py --llm groq       Use Groq LLM extraction instead of the keyword extractor
+                                   (requires GROQ_API_KEY and `groq`); tune with --model
+                                   and --mode (strict, best_effort, json_object)
 
-What it does: it is the INTERFACE. It holds no medical logic.
-    - asks "what is happening?", then calls handle_message / handle_intake
-      (step 9) and looks at result.action:
-          ASK_INTAKE    -> the age / sex / conditions questions, as numbers
-          ASK_QUESTION  -> shows the question text (step 10), reads the answer
-          SHOW_RESULT   -> builds and prints the final screen (step 10)
-    - free text is read by demo_extractor (keywords, NOT an AI) by default, or by
-      the Groq extractor of step 13 with --llm groq.
-
-The intake prompts exist in English and French only for now (the interface
-strings are kept out of texts.json on purpose). The questions and the final
-screen exist in all four languages.
-
-Everything that talks to the keyboard and the screen goes through two small
-functions (`ask` and `say`), so tests can play a whole conversation.
+Design:
+- Acts purely as an I/O layer without medical decision logic.
+- Delegates conversation state transitions to `handle_message` and `handle_intake`,
+  dispatching on `result.action` (`ASK_INTAKE`, `ASK_QUESTION`, `SHOW_RESULT`).
+- Routes all terminal I/O through injectable `ask` and `say` callables to support
+  deterministic end-to-end testing.
 """
 
 import argparse
 import re
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
+from dotenv import load_dotenv
 
 from effective_facts import effective_facts
 from explain import build_explanation, render_text
@@ -40,18 +32,13 @@ from pipeline import Action, Pipeline, TurnResult, handle_intake, handle_message
 from schema import CaseState, ChronicCondition, Language, Sex
 from text import Texts, get_text, load_texts
 
-from dotenv import load_dotenv
-from pathlib import Path
-# Get the project root directory
 BASE_DIR = Path(__file__).resolve().parent.parent
-
-# Load the .env file
 load_dotenv(BASE_DIR / ".env")
 
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
 
-MAX_STEPS = 60          # a safety net: a conversation can never loop forever
+MAX_STEPS = 60  # Guard against infinite conversation loops
 
 CONDITION_ORDER = (
     ChronicCondition.DIABETES,
@@ -105,28 +92,26 @@ UI = {
 
 
 def ui_for(language: Language | None) -> dict[str, str]:
-    """English interface strings for English, French for everything else
-    (French is also the default language of the texts)."""
+    """Return English UI strings for English, and French UI strings by default."""
     return UI["en"] if language == Language.EN else UI["fr"]
 
 
 # --------------------------------------------------------------------------
-# Intake, as numbered choices
+# Intake parsing and prompts
 # --------------------------------------------------------------------------
 
 def parse_sex(raw: str) -> Sex | None:
-    """'1' female, '2' male, '3' or blank unknown; anything else None (invalid)."""
+    """Parse numbered sex input ('1' female, '2' male, '3'/blank unknown) or return None."""
     return {"1": Sex.FEMALE, "2": Sex.MALE, "3": Sex.UNKNOWN, "": Sex.UNKNOWN}.get(raw.strip())
 
 
 def parse_conditions(raw: str) -> tuple[list[ChronicCondition] | None, bool] | None:
-    """Read the numbers typed for the chronic conditions.
+    """Parse comma- or space-separated chronic condition selections.
 
-    Returns (conditions, wants_other_text), or None when the input is invalid.
-      blank, or only 9      -> (None, False)   "I don't know"
-      only 7                -> ([], False)     "none"
-      1..6 and/or 8         -> (the chosen ones, True if 8 was chosen)
-    A 7 or 9 typed together with real choices is ignored.
+    Returns (conditions, wants_other_text), or None if the input is invalid:
+      - blank or only 9 -> (None, False) ("I don't know")
+      - only 7          -> ([], False)   ("none")
+      - 1..6 and/or 8   -> (selected conditions, True if 8 was selected)
     """
     tokens = [t for t in re.split(r"[,\s;]+", raw.strip()) if t]
     if not tokens:
@@ -144,10 +129,10 @@ def parse_conditions(raw: str) -> tuple[list[ChronicCondition] | None, bool] | N
 
 
 def run_intake(ask: Ask, say: Say, ui: dict[str, str]) -> IntakeAnswers:
-    """Ask age, sex and chronic conditions. "I don't know" is never an error."""
+    """Prompt for age, sex, and chronic conditions, allowing unknown/blank answers."""
     say(ui["intake_intro"])
 
-    while True:                                           # age
+    while True:
         raw = ask(ui["age"])
         if not raw.strip():
             age = None
@@ -157,13 +142,13 @@ def run_intake(ask: Ask, say: Say, ui: dict[str, str]) -> IntakeAnswers:
             break
         say(ui["invalid"])
 
-    while True:                                           # sex
+    while True:
         sex = parse_sex(ask(ui["sex"]))
         if sex is not None:
             break
         say(ui["invalid"])
 
-    while True:                                           # chronic conditions
+    while True:
         parsed = parse_conditions(ask(ui["conditions"]))
         if parsed is not None:
             conditions, wants_other = parsed
@@ -171,16 +156,20 @@ def run_intake(ask: Ask, say: Say, ui: dict[str, str]) -> IntakeAnswers:
         say(ui["invalid"])
 
     other_text = ask(ui["other"]) if wants_other else None
-    return IntakeAnswers(age=age, sex=sex, chronic_conditions=conditions,
-                         other_conditions_text=other_text)
+    return IntakeAnswers(
+        age=age,
+        sex=sex,
+        chronic_conditions=conditions,
+        other_conditions_text=other_text,
+    )
 
 
 # --------------------------------------------------------------------------
-# The debug view: what every step decided
+# Diagnostics
 # --------------------------------------------------------------------------
 
 def format_debug(result: TurnResult) -> str:
-    """A few lines that show the system thinking (for --debug and for learning)."""
+    """Format a compact diagnostic summary of the current turn's state and decision."""
     d = result.decision
     level = d.level.value if d.level else "no level yet"
     facts = []
@@ -201,7 +190,7 @@ def format_debug(result: TurnResult) -> str:
 
 
 # --------------------------------------------------------------------------
-# The chat
+# Conversation loop
 # --------------------------------------------------------------------------
 
 def run_chat(
@@ -212,7 +201,7 @@ def run_chat(
     force_language: Language | None = None,
     debug: bool = False,
 ) -> TurnResult:
-    """Play one whole conversation. Returns the last TurnResult (a SHOW_RESULT)."""
+    """Run a complete triage conversation and return the terminal SHOW_RESULT TurnResult."""
     say(BANNER)
     result = handle_message(pipeline, CaseState(), ask(ui_for(force_language)["first"]))
 
@@ -231,32 +220,34 @@ def run_chat(
             reply = ask(ui["hint"] + "\n> ")
             result = handle_message(pipeline, result.state, reply)
 
-        else:                                               # Action.SHOW_RESULT
+        else:  # Action.SHOW_RESULT
             explanation = build_explanation(result.decision, language, texts, pipeline.lookup)
             say("")
             say(render_text(explanation))
             return result
 
-    raise RuntimeError("the conversation did not end: this should never happen")
+    raise RuntimeError("Conversation exceeded MAX_STEPS without reaching a terminal result.")
 
 
 def build_extractor(name: str, model: str = DEFAULT_MODEL, mode: str = "strict", client=None):
-    """The function that reads free text: the keyword stand-in, or Groq.
-
-    `client` is for tests (a fake with the same shape as the real one); without
-    it, the real Groq client is created from GROQ_API_KEY.
-    """
-
+    """Build the free-text extractor (`demo` keyword extractor or `groq` LLM extractor)."""
     return make_groq_extractor(client or make_groq_client(), model=model, mode=mode)
 
 
 def main(argv: Sequence[str] | None = None, ask: Ask = input, say: Say = print, client=None) -> int:
-    parser = argparse.ArgumentParser(description="Triage assistant, command-line prototype")
-    parser.add_argument("--lang", choices=[language.value for language in Language],
-                        help="force the language of the questions and the final screen")
+    parser = argparse.ArgumentParser(description="Triage assistant CLI")
+    parser.add_argument(
+        "--lang",
+        choices=[language.value for language in Language],
+        help="force the language of the questions and the final screen",
+    )
     parser.add_argument("--debug", action="store_true", help="print what every step decided")
-    parser.add_argument("--llm", choices=["demo", "groq"], default="demo",
-                        help="who reads the free text: the keyword stand-in (default) or Groq")
+    parser.add_argument(
+        "--llm",
+        choices=["demo", "groq"],
+        default="demo",
+        help="extractor backend: keyword stand-in (default) or Groq",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Groq model (with --llm groq)")
     parser.add_argument("--mode", choices=MODES, default="strict", help="Groq output mode (with --llm groq)")
     args = parser.parse_args(argv)
@@ -264,7 +255,7 @@ def main(argv: Sequence[str] | None = None, ask: Ask = input, say: Say = print, 
     language = Language(args.lang) if args.lang else None
     try:
         extractor = build_extractor(args.llm, args.model, args.mode, client)
-    except RuntimeError as error:                          # no key, or no groq package
+    except RuntimeError as error:
         say(f"Error: {error}")
         return 2
 

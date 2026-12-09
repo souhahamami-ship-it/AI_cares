@@ -1,41 +1,27 @@
-#answer
-"""Short answers (layer 1, step 6): reading a bare "yes" / "no" / "I don't know".
+"""Deterministic parser for bare short answers ("yes", "no", "I don't know").
 
-What goes in:   the patient's message
-                the pending question (CaseState.pending_question)
-                the dictionary (data/short_answers.json)
-What comes out: a NEW CaseState with the answer turned into fact(s) and the
-                pending question cleared, or None when the message is not a
-                clear short answer (then it is the LLM extractor's job, later).
+Inputs:
+    - The patient's raw message
+    - The active pending question (`CaseState.pending_question`)
+    - The normalized short-answer lookup dictionary (`data/short_answers.json`)
 
-This file does three things, in this order (same pattern as before):
-  1. NORMALIZE text and LOAD the dictionary           (complete)
-  2. CLASSIFY a message: YES / NO / UNSURE / None     <-- YOUR PART
-  3. BUILD the facts and APPLY them to the state      <-- YOUR PART
+Output:
+    - A new `CaseState` with extracted `Fact` records appended and `pending_question`
+      cleared, or `None` if the message is not an unambiguous short answer (deferring
+      complex or qualified replies to the LLM extractor).
 
-Decisions behind this file
---------------------------
-1. The dictionary is DATA (short_answers.json), like the rules: a native
-   speaker can fix a spelling without reading Python.
-2. WHOLE-MESSAGE match only. "yes" is a short answer. "yes but only at night"
-   is NOT: it goes to the LLM. A dictionary that searched for words inside
-   sentences would misread "no, I mean yes".
-3. "I don't know" / "maybe" give status UNCERTAIN, deterministically.
-4. The evidence is the patient's own message (stripped), so the "evidence must
-   be a real substring of the message" check of step 8 passes by construction.
-5. A presence question ("Do you have trouble breathing?") uses the pending
-   question's yes_status / no_status. An attribute question ("Did it start
-   suddenly?") uses ATTRIBUTE_VALUES below.
-6. A "no" to a severity or duration question does NOT invent a value ("not
-   severe" does not say whether it is mild or moderate): no new fact, the
-   attribute stays unknown. The question still counts as asked, because the
-   question builder (step 7) put its id in asked_questions when it asked it.
-   So THIS file never touches asked_questions.
-7. New facts get the `turn` that the caller passes in.
-
-Schema changes this file needs (see the instructions):
-  - schema.Attribute        (moved from checklists.py)
-  - PendingQuestion.attribute: Attribute | None = None
+Design decisions:
+1. Externalized vocabulary: short-answer tokens live in `short_answers.json` so native
+   speakers can add or correct spellings across languages without modifying Python code.
+2. Whole-message matching only: "yes" resolves deterministically, whereas "yes but only
+   at night" returns `None` for LLM extraction so qualifiers are never lost.
+3. Uncertainty preservation: replies like "maybe" or "I don't know" map explicitly to
+   `Status.UNCERTAIN`.
+4. Verbatim evidence: `evidence` is set to `message.strip()`, guaranteeing downstream
+   substring verification checks pass by construction.
+5. Attribute asymmetry: a "no" to severity or duration yields no fact (`None`) rather than
+   inventing a milder bucket, while still clearing the pending question. `asked_questions`
+   is managed upstream by the question builder and is never mutated here.
 """
 
 import json
@@ -58,7 +44,6 @@ from schema import (
     Status,
 )
 
-# data/ sits next to src/:   triage/src/answers.py -> triage/data/short_answers.json
 DEFAULT_SHORT_ANSWERS_PATH = Path(__file__).resolve().parent.parent / "data" / "short_answers.json"
 
 
@@ -68,12 +53,8 @@ class Answer(str, Enum):
     UNSURE = "unsure"
 
 
-# What a clear YES / NO means for an ATTRIBUTE question.
-# (value if the patient says yes, value if the patient says no); None = "no value".
-#   onset:    "Did it start suddenly?"      yes -> sudden,  no -> gradual
-#   severity: "Is it severe?"               yes -> severe,  no -> nothing
-#   duration: "A day or more?"              yes -> 1d_to_7d (the lowest bucket
-#                                                that answer implies), no -> nothing
+# Maps an attribute question to (value_if_yes, value_if_no).
+# `None` indicates no value should be inferred from a negative answer.
 ATTRIBUTE_VALUES: dict[Attribute, tuple] = {
     Attribute.ONSET: (Onset.SUDDEN, Onset.GRADUAL),
     Attribute.SEVERITY: (Severity.SEVERE, None),
@@ -82,35 +63,34 @@ ATTRIBUTE_VALUES: dict[Attribute, tuple] = {
 
 
 # --------------------------------------------------------------------------
-# 1. Normalizing and loading (complete: read it, you do not have to write it)
+# 1. Normalization and dictionary loading
 # --------------------------------------------------------------------------
 
 def normalize(text: str) -> str:
-    """Make different spellings of the same short answer identical.
+    """Normalize casing, accents, punctuation, repeated letters, and whitespace.
 
-    "  Yes!! " -> "yes"      "YESSSS" -> "yes"      "نعم؟" -> "نعم"
-    "لَا" -> "لا"             "إيه" -> "ايه"          "peut-être" -> "peut etre"
-    "don't" -> "dont"
+    Examples:
+        "  Yes!! " -> "yes"      "YESSSS" -> "yes"      "نعم؟" -> "نعم"
+        "لَا" -> "لا"             "إيه" -> "ايه"          "peut-être" -> "peut etre"
+        "don't" -> "dont"
     """
-    # casefold: lowercase that also works for other alphabets.
-    # NFKD: splits a letter from its accent ("é" -> "e" + a combining accent,
-    # "إ" -> "ا" + a combining hamza), so the accent can be dropped next.
+    # NFKD decomposes accented/diacritic characters so combining marks can be stripped.
     text = unicodedata.normalize("NFKD", text.casefold())
     kept = []
     for ch in text:
         category = unicodedata.category(ch)
-        if unicodedata.combining(ch) or ch == "\u0640":   # accents, diacritics, tatweel
+        if unicodedata.combining(ch) or ch == "\u0640":  # Diacritics, accents, and tatweel
             continue
-        if category == "Pd":                              # a dash: "peut-etre" -> two words
+        if category == "Pd":  # Convert dashes into word separators
             kept.append(" ")
-        elif category[0] in "PS":                         # ! ? . , ' ؟ ، emoji ...
+        elif category[0] in "PS":  # Strip punctuation and symbols
             continue
         else:
             kept.append(ch)
-    # "yessss" -> "yes", "laaaa" -> "la". Applied to the dictionary too, so both
-    # sides always agree.
+
+    # Collapse elongated characters ("yessss" -> "yes") identically for input and dictionary.
     text = re.sub(r"(.)\1+", r"\1", "".join(kept))
-    return " ".join(text.split())                         # trim and collapse spaces
+    return " ".join(text.split())
 
 
 class ShortAnswerMeta(BaseModel):
@@ -121,7 +101,7 @@ class ShortAnswerMeta(BaseModel):
 
 
 class ShortAnswerFile(BaseModel):
-    """The shape of short_answers.json."""
+    """Schema for `data/short_answers.json`."""
     model_config = ConfigDict(extra="forbid")
 
     meta: ShortAnswerMeta
@@ -131,8 +111,7 @@ class ShortAnswerFile(BaseModel):
 
 
 def build_lookup(content: ShortAnswerFile) -> dict[str, Answer]:
-    """normalized word -> Answer. Raises ValueError on a mistake in the data:
-    a word that normalizes to nothing, or one listed under two different answers."""
+    """Build a normalized token -> Answer map, raising ValueError on empty or conflicting entries."""
     lookup: dict[str, Answer] = {}
     for answer, words in (
         (Answer.YES, content.yes),
@@ -152,37 +131,23 @@ def build_lookup(content: ShortAnswerFile) -> dict[str, Answer]:
 
 
 def load_short_answers(path: Path | str = DEFAULT_SHORT_ANSWERS_PATH) -> dict[str, Answer]:
-    """Read and validate the dictionary file, return the lookup table.
-
-    - missing file          -> FileNotFoundError
-    - broken JSON           -> json.JSONDecodeError
-    - wrong content         -> pydantic.ValidationError
-    - empty / conflicting word -> ValueError
-    """
+    """Load and validate `short_answers.json` into a normalized lookup dictionary."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return build_lookup(ShortAnswerFile.model_validate(raw))
 
 
 # --------------------------------------------------------------------------
-# 2. Classifying   <-- YOUR PART
+# 2. Classification
 # --------------------------------------------------------------------------
 
 def classify(text: str, lookup: dict[str, Answer]) -> Answer | None:
-    """Is the WHOLE message a clear YES, NO or UNSURE? Otherwise None.
-
-    "Yes!" -> YES     "laaa" -> NO     "I don't know" -> UNSURE
-    "yes but only at night" -> None    "" -> None    "!!!" -> None
-
-    Hint: one line. normalize() the text and look it up. dict.get() returns
-    None for a missing key, which is exactly what we want.
-    """
+    """Return YES, NO, or UNSURE if the entire message matches a known short answer, else None."""
     return lookup.get(normalize(text))
 
 
 # --------------------------------------------------------------------------
-# 3. Building facts and applying them   <-- YOUR PART
-#    Pure functions: never modify the arguments.
+# 3. Fact construction and state transition
 # --------------------------------------------------------------------------
 
 def facts_from_answer(
@@ -191,29 +156,7 @@ def facts_from_answer(
     message: str,
     turn: int,
 ) -> list[Fact]:
-    """The fact(s) that a clear short answer produces (a list, possibly empty).
-
-    PRESENCE question (pending.attribute is None): always exactly one fact.
-        name     = pending.target
-        status   = pending.yes_status if YES, pending.no_status if NO,
-                   Status.UNCERTAIN if UNSURE
-    ATTRIBUTE question (pending.attribute is set):
-        UNSURE                         -> []  (nothing learned)
-        otherwise look up the pair in ATTRIBUTE_VALUES[pending.attribute]:
-        the first value for YES, the second for NO.
-        value is None                  -> []  (do not invent a value)
-        else one fact: name = pending.target, status = PRESENT, and the
-        attribute set to the value (onset=..., severity=... or duration=...).
-    Every fact:
-        evidence = message.strip()    source = Source.CHAT    turn = turn
-        (experiencer keeps its default: the pending question is about the patient)
-
-    Hints:
-      - Fact(name=..., status=..., evidence=..., source=..., turn=..., onset=Onset.SUDDEN)
-      - To pass an attribute whose NAME is in a variable, use ** unpacking:
-            Fact(..., **{pending.attribute.value: value})
-        because pending.attribute.value is "onset", "severity" or "duration".
-    """
+    """Convert a classified short answer to a pending question into zero or one Fact records."""
     evidence = message.strip()
     if pending.attribute is None:
         status = {
@@ -221,15 +164,33 @@ def facts_from_answer(
             Answer.NO: pending.no_status,
             Answer.UNSURE: Status.UNCERTAIN,
         }[answer]
-        return [Fact(name=pending.target, status=status, evidence=evidence,
-                     source=Source.CHAT, turn=turn)]
+        return [
+            Fact(
+                name=pending.target,
+                status=status,
+                evidence=evidence,
+                source=Source.CHAT,
+                turn=turn,
+            )
+        ]
+
     if answer == Answer.UNSURE:
         return []
+
     value = ATTRIBUTE_VALUES[pending.attribute][0 if answer == Answer.YES else 1]
     if value is None:
         return []
-    return [Fact(name=pending.target, status=Status.PRESENT, evidence=evidence,
-                 source=Source.CHAT, turn=turn, **{pending.attribute.value: value})]  
+
+    return [
+        Fact(
+            name=pending.target,
+            status=Status.PRESENT,
+            evidence=evidence,
+            source=Source.CHAT,
+            turn=turn,
+            **{pending.attribute.value: value},
+        )
+    ]
 
 
 def apply_short_answer(
@@ -238,29 +199,22 @@ def apply_short_answer(
     turn: int,
     lookup: dict[str, Answer],
 ) -> CaseState | None:
-    """Read `message` as the answer to the pending question.
+    """Apply a short answer to `state` if a question is pending and `message` is unambiguous.
 
-    Return None (nothing to do here) when:
-      - there is no pending question, or
-      - the message is not a clear short answer.
-    Otherwise return a NEW state where:
-      - the new fact(s) are APPENDED after the existing ones (never replace);
-      - pending_question is None again;
-      - everything else is unchanged (asked_questions too, see decision 6).
-    The `state` argument is left untouched.
-
-    Hints:
-      - classify(...) first, then facts_from_answer(...).
-      - state.model_copy(deep=True, update={...}) like in apply_intake.
-      - [*state.facts, *new_facts] builds the new list without editing the old one.
+    Returns a deep copy of `state` with new facts appended and `pending_question` cleared,
+    or `None` when the message should fall through to full extraction.
     """
     if state.pending_question is None:
         return None
     answer = classify(message, lookup)
     if answer is None:
         return None
+
     new_facts = facts_from_answer(state.pending_question, answer, message, turn)
-    return state.model_copy(deep=True, update={
-        "facts": [*state.facts, *new_facts],
-        "pending_question": None,
-    })
+    return state.model_copy(
+        deep=True,
+        update={
+            "facts": [*state.facts, *new_facts],
+            "pending_question": None,
+        },
+    )

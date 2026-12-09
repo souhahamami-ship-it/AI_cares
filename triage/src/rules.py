@@ -1,19 +1,14 @@
-"""Rule models and loader (layer 1, step 2b).
+"""Clinical rule schema, startup validation, and JSON loader.
 
-This file does three things, in this order:
-  1. DESCRIBE the shape of a rule (Pydantic models)
-  2. VALIDATE it (a typo or a missing field fails at startup, not mid-conversation)
-  3. LOAD data/rules.json into those models (load_rules)
+This module defines the Pydantic models representing `data/rules.json`, enforces structural
+and clinical invariants at load time, and exposes `load_rules()`. Rule evaluation against
+patient facts is handled separately by `matcher.py`.
 
-It does NOT decide whether a rule fires for a patient. That is the matcher.
-
-A condition (the "when" of a rule) is one of four node types, told apart by
-their keys:
-    {"fact": "headache", "onset": ["sudden"]}      -> FactCondition
-    {"patient": {"age_min": 65}}                    -> PatientCondition
-    {"all": [ ...conditions... ]}                   -> AllCondition
-    {"any": [ ...conditions... ]}                   -> AnyCondition
-"all" and "any" contain conditions, so a condition can contain conditions.
+Condition AST node types (discriminated by key):
+    {"fact": "headache", "onset": ["sudden"]}  -> FactCondition
+    {"patient": {"age_min": 65}}                -> PatientCondition
+    {"all": [ ...conditions... ]}               -> AllCondition (logical AND)
+    {"any": [ ...conditions... ]}               -> AnyCondition (logical OR)
 """
 
 import json
@@ -24,31 +19,27 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from schema import ChronicCondition, Duration, FactName, Onset, Severity, Sex, Status
 
-# data/ sits next to src/:   triage/src/rules.py  ->  triage/data/rules.json
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "data" / "rules.json"
 
 
 # --------------------------------------------------------------------------
-# A rule's severity is its VOTE, not the final level.
-# (schema.Severity is how bad a SYMPTOM is; this is how urgent a RULE's verdict
-# is. Different ideas, so different enums. The final level EMERGENCY / HIGH /
-# LOW is produced later by the decision policy.)
+# Rule severity (distinct from symptom severity in schema.py)
 # --------------------------------------------------------------------------
 
 class RuleSeverity(str, Enum):
+    """Urgency vote emitted when a rule fires (mapped to a final Level by decision.py)."""
+
     CRITICAL = "critical"
     HIGH = "high"
 
 
 # --------------------------------------------------------------------------
-# Condition nodes
+# Condition AST nodes
 # --------------------------------------------------------------------------
 
 class FactCondition(BaseModel):
-    """True when the patient's effective fact has this status and these details.
+    """Leaf condition matching a resolved patient fact's status and optional attributes."""
 
-    Strict matching: a limit only matches a KNOWN value that is in the list.
-    """
     model_config = ConfigDict(extra="forbid")
 
     fact: FactName
@@ -60,18 +51,18 @@ class FactCondition(BaseModel):
     @field_validator("onset", "severity", "duration")
     @classmethod
     def _limit_lists_not_empty(cls, value):
-        # An empty list would mean "matches nothing", which is always a mistake.
         if value is not None and len(value) == 0:
             raise ValueError("a limit list cannot be empty; omit the key instead")
         return value
 
 
 class PatientLimits(BaseModel):
-    """The inner part of {"patient": {...}}. Every limit present must hold."""
+    """Demographic and chronic-condition constraints inside a `PatientCondition`."""
+
     model_config = ConfigDict(extra="forbid")
 
-    age_min: int | None = Field(default=None, ge=0, le=120)   # inclusive
-    age_max: int | None = Field(default=None, ge=0, le=120)   # inclusive
+    age_min: int | None = Field(default=None, ge=0, le=120)
+    age_max: int | None = Field(default=None, ge=0, le=120)
     sex: Sex | None = None
     chronic_condition: ChronicCondition | None = None
 
@@ -99,19 +90,17 @@ class PatientCondition(BaseModel):
     patient: PatientLimits
 
 
-# "all" and "any" are Python built-ins, so the fields get other names and an
-# alias keeps the JSON key unchanged. The type "Condition" is written as a
-# string because it is defined just below (a self-reference).
-
 class AllCondition(BaseModel):
-    """True when EVERY child condition is true."""
+    """Composite condition satisfied when every child condition matches."""
+
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     all_: list["Condition"] = Field(alias="all", min_length=1)
 
 
 class AnyCondition(BaseModel):
-    """True when AT LEAST ONE child condition is true."""
+    """Composite condition satisfied when at least one child condition matches."""
+
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     any_: list["Condition"] = Field(alias="any", min_length=1)
@@ -119,13 +108,12 @@ class AnyCondition(BaseModel):
 
 Condition = FactCondition | PatientCondition | AllCondition | AnyCondition
 
-# Now that "Condition" exists, finish building the two self-referencing models.
 AllCondition.model_rebuild()
 AnyCondition.model_rebuild()
 
 
 # --------------------------------------------------------------------------
-# Rule and rule set
+# Rule and rule set models
 # --------------------------------------------------------------------------
 
 class Rule(BaseModel):
@@ -175,13 +163,7 @@ class RuleSet(BaseModel):
 # --------------------------------------------------------------------------
 
 def load_rules(path: Path | str = DEFAULT_RULES_PATH) -> RuleSet:
-    """Read a rules file and validate it. Raises on any problem.
-
-    - missing file          -> FileNotFoundError
-    - broken JSON syntax    -> json.JSONDecodeError
-    - wrong content (typo, missing advice_key, ...) -> pydantic.ValidationError
-    """
-    # utf-8 explicitly: the Windows default encoding is not utf-8.
+    """Load and validate a clinical rules JSON file."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return RuleSet.model_validate(raw)

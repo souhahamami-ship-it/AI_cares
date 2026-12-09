@@ -1,81 +1,70 @@
-#red-flag questions per complaint
-"""Checklists (layer 1, step 4): what to ask next, and when we may stop asking.
+"""Red-flag follow-up checklists: determines what to ask next and when questioning is complete.
 
-What goes in:   a ChecklistSet (loaded from data/checklists.json)
-                the effective facts (from effective_facts.py)
-                the ids of the questions already asked (CaseState.asked_questions)
-What comes out: checklist_done(...) -> bool              feeds decision.decide()
-                next_item(...)      -> ChecklistItem|None  the next question to ask
+Inputs:
+    - `ChecklistSet` loaded and validated from `data/checklists.json`
+    - Effective patient facts (`effective_facts.py`)
+    - Previously asked question IDs (`CaseState.asked_questions`)
 
-This file does three things, in this order (same pattern as rules.py):
-  1. DESCRIBE the shape of a checklist (Pydantic models)
-  2. VALIDATE it when the file is loaded
-  3. USE it: checklist_done and next_item          <-- YOUR PART (stubs below)
+Outputs:
+    - `checklist_done(...) -> bool`: signals whether mandatory red-flag checks are complete
+    - `next_item(...) -> ChecklistItem | None`: selects the highest-priority unresolved question
 
-It does NOT phrase questions (templates / LLM) and does NOT choose the level.
+This module defines the checklist schema, validates the JSON configuration at load time,
+and evaluates pure selection logic. Question phrasing and triage level assignment are handled
+by downstream layers.
 
-Vocabulary
-----------
-trigger   A fact name. When the patient has that fact PRESENT, its checklist is
-          "active". Example: trigger "headache" -> the headache checklist.
-item      One red-flag question. Two kinds:
-            - presence question: attribute is None.
-                "Do you also have <fact>?"   Resolved when we know ANYTHING
-                about that fact (present, absent or uncertain).
-            - attribute question: attribute is onset / severity / duration.
-                "Did the <fact> start suddenly?"   Resolved when that attribute
-                of the fact is known (not "unknown").
-          In both cases an item is also resolved once its question was ASKED
-          (its id is in asked_questions), so a useless answer never makes us
-          ask the same thing forever.
-priority  1 = most dangerous, asked first. Items with priority <=
-          REQUIRED_PRIORITY must be resolved before a checklist counts as done.
-question_id  Derived, not stored: "breathing_difficulty" for a presence
-          question, "headache.onset" for an attribute question. Two checklists
-          that ask the same thing share the same id, so it is asked only once.
+Vocabulary:
+    trigger      A `FactName`. When present on the patient, its checklist becomes active
+                 (e.g., trigger `"headache"` activates the headache checklist).
+    item         A single red-flag question, either:
+                 - Presence (`attribute is None`): "Do you also have <fact>?" Resolved once
+                   any status (present, absent, or uncertain) is recorded for that fact.
+                 - Attribute (`onset` / `severity` / `duration`): "Did <fact> start suddenly?"
+                   Resolved once that attribute is no longer `"unknown"`.
+                 Any item is also treated as resolved once its `question_id` appears in
+                 `asked_questions`, preventing repeated questioning on ambiguous replies.
+    priority     Urgency rank (`1` = highest urgency). All items with `priority <= REQUIRED_PRIORITY`
+                 must be resolved before a checklist is considered complete.
+    question_id  Derived identifier (`"breathing_difficulty"` for presence items,
+                 `"headache.onset"` for attribute items). Shared across checklists so duplicate
+                 questions are asked at most once.
 """
 
 import json
 from collections.abc import Sequence
-
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from schema import MAIN_COMPLAINTS, Fact, FactName, Status, Attribute
+from schema import MAIN_COMPLAINTS, Attribute, Fact, FactName, Status
 
-# data/ sits next to src/:   triage/src/checklists.py -> triage/data/checklists.json
 DEFAULT_CHECKLISTS_PATH = Path(__file__).resolve().parent.parent / "data" / "checklists.json"
 
-# Items with priority <= this must be resolved for a checklist to be "done".
-# (README open item: "which priority items are mandatory".)
+# Items with priority <= REQUIRED_PRIORITY must be resolved before checklist_done() returns True.
 REQUIRED_PRIORITY = 2
 
 
 # --------------------------------------------------------------------------
-# 1. Shape of a checklist
+# 1. Checklist schema
 # --------------------------------------------------------------------------
-
-
-
 
 class ChecklistItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     fact: FactName
-    attribute: Attribute | None = None      # None = presence question
+    attribute: Attribute | None = None  # None indicates a presence question
     priority: int = Field(ge=1)
 
     @property
     def question_id(self) -> str:
-        """Stable id: goes into CaseState.asked_questions and PendingQuestion."""
+        """Stable identifier recorded in `CaseState.asked_questions` and `PendingQuestion`."""
         if self.attribute is None:
             return self.fact.value
         return f"{self.fact.value}.{self.attribute.value}"
 
     @property
     def question_key(self) -> str:
-        """Key of the reviewed question template (translated once per language)."""
+        """Template lookup key for localized question text."""
         return "question_" + self.question_id.replace(".", "_")
 
 
@@ -136,39 +125,26 @@ class ChecklistSet(BaseModel):
 # --------------------------------------------------------------------------
 
 def load_checklists(path: Path | str = DEFAULT_CHECKLISTS_PATH) -> ChecklistSet:
-    """Read a checklists file and validate it. Raises on any problem.
-
-    - missing file       -> FileNotFoundError
-    - broken JSON syntax -> json.JSONDecodeError
-    - wrong content      -> pydantic.ValidationError
-    """
+    """Load and validate a checklists JSON file."""
     path = Path(path)
     if not path.is_file():
-        raise FileNotFoundError(f"checklists file not found: {path}")    
+        raise FileNotFoundError(f"checklists file not found: {path}")
     if path.suffix.lower() != ".json":
-        raise ValueError(f"checklists file must be JSON: {path}")    
+        raise ValueError(f"checklists file must be JSON: {path}")
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return ChecklistSet.model_validate(raw)
 
 
 # --------------------------------------------------------------------------
-# 3. Using the checklists   <-- YOUR PART
-#    Three small functions. Pure: never modify the arguments.
-#    `facts` is the dict returned by effective_facts(state).
+# 3. Checklist evaluation
 # --------------------------------------------------------------------------
 
 def _active_checklists(
     checklists: ChecklistSet,
     facts: dict[FactName, Fact],
 ) -> list[Checklist]:
-    """The checklists whose trigger the patient has PRESENT, in file order.
-
-    Hints:
-      - facts.get(name) is None when nothing is known about that name.
-      - Only status == Status.PRESENT activates a checklist. An explicit
-        "no headache" must NOT.
-    """
+    """Return checklists whose trigger fact is PRESENT, preserving file order."""
     return [
         checklist
         for checklist in checklists.checklists
@@ -176,24 +152,19 @@ def _active_checklists(
         and fact.status == Status.PRESENT
     ]
 
+
 def _is_resolved(
     item: ChecklistItem,
     facts: dict[FactName, Fact],
     asked_questions: Sequence[str],
 ) -> bool:
-    """Do we already have an answer for this item?
+    """Determine whether a checklist item has already been asked or answered.
 
     Rules:
-      1. If item.question_id is in asked_questions -> resolved.
-      2. Presence item (attribute is None): resolved if the fact exists in
-         `facts` with ANY status (present, absent or uncertain).
-      3. Attribute item: resolved if the fact exists AND the attribute is not
-         "unknown".
-
-    Hints:
-      - getattr(fact, item.attribute.value) gives the Onset / Severity /
-        Duration member; all three enums use the value "unknown".
-      - Missing is not negative: a fact that does not exist is NOT resolved.
+    1. Resolved if `item.question_id` is already in `asked_questions`.
+    2. Presence item (`attribute is None`): resolved if the fact exists in `facts`
+       with any status (`present`, `absent`, or `uncertain`).
+    3. Attribute item: resolved if the fact exists and the target attribute is not `"unknown"`.
     """
     if item.question_id in asked_questions:
         return True
@@ -201,7 +172,7 @@ def _is_resolved(
     if fact is None:
         return False
     if item.attribute is None:
-        return True     
+        return True
     attribute_value = getattr(fact, item.attribute.value)
     return attribute_value != "unknown"
 
@@ -211,39 +182,33 @@ def checklist_done(
     facts: dict[FactName, Fact],
     asked_questions: Sequence[str],
 ) -> bool:
-    """Are the red-flag questions finished? (This becomes decide()'s flag.)
+    """Return True when all mandatory red-flag checks for active complaints are complete.
 
-    Return False when:
-      A. the patient has a PRESENT main complaint (schema.MAIN_COMPLAINTS)
-         that has no checklist at all (this covers other_complaint: it can
-         never be cleared, so the case runs into the question limit -> HIGH);
-      B. there is no active checklist (vague message: we know nothing yet);
-      C. any item with priority <= REQUIRED_PRIORITY, in any active checklist,
-         is not resolved.
-    Otherwise True.
-
-    Hint: check A first, then B, then C. Use _active_checklists and _is_resolved.
+    Returns False when:
+    A. Any present main complaint (`schema.MAIN_COMPLAINTS`) lacks a defined checklist
+       (e.g., `other_complaint`, which cannot be cleared via checklist).
+    B. No checklist is currently active (insufficient symptom information).
+    C. Any item with `priority <= REQUIRED_PRIORITY` in an active checklist is unresolved.
     """
-
     triggers = {c.trigger for c in checklists.checklists}
 
-    # A. a present main complaint with no checklist can never be cleared
+    # A. A present main complaint with no checklist cannot be cleared.
     for name, fact in facts.items():
         if name in MAIN_COMPLAINTS and fact.status == Status.PRESENT and name not in triggers:
             return False
 
-    # B. nothing active: we know nothing yet
+    # B. No active complaints identified yet.
     active = _active_checklists(checklists, facts)
     if not active:
         return False
 
-    # C. every required item must be resolved
+    # C. Every mandatory item across active checklists must be resolved.
     return all(
         _is_resolved(item, facts, asked_questions)
         for checklist in active
         for item in checklist.items
         if item.priority <= REQUIRED_PRIORITY
-    )            
+    )
 
 
 def next_item(
@@ -251,19 +216,13 @@ def next_item(
     facts: dict[FactName, Fact],
     asked_questions: Sequence[str],
 ) -> ChecklistItem | None:
-    """The next question to ask, or None if there is nothing left to ask.
+    """Return the highest-priority unresolved item across active checklists, or None.
 
-    - Candidates: unresolved items of the ACTIVE checklists (any priority).
-    - Lowest priority number first, across ALL active checklists
-      (priority 1 of every complaint comes before any priority 2).
-    - Ties: file order (checklist order, then item order).
-    - Several checklists may contain the same question_id: that is fine, it is
-      only returned once because asking it makes it resolved.
-
-    Hint: build the list of candidates in file order, then min(candidates,
-    key=lambda item: item.priority). Python's min() returns the FIRST of
-    several equal minimums, which is exactly the tie rule. Remember min() of an
-    empty list raises ValueError: handle the empty case first.
+    Selection rules:
+    - Considers unresolved items across all active checklists (regardless of priority).
+    - Lowest priority number is selected first across all active complaints
+      (e.g., priority 1 of every active complaint precedes any priority 2).
+    - Ties preserve checklist order, then item order within each checklist.
     """
     candidates = [
         item

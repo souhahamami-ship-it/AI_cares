@@ -1,22 +1,20 @@
-"""Effective facts: one clean fact per name, resolved from the full history.
+"""Fact resolution: collapses append-only conversation history into current patient state.
 
-The CaseState keeps every fact ever extracted (append-only). The rule matcher
-should not have to untangle that, so this module collapses the history into
-what we currently believe about the patient.
+`CaseState` retains every extracted `Fact` chronologically. This module reduces that
+history into a single resolved `Fact` per `FactName` for downstream rule evaluation.
 
-Resolution rules (README section 5.6):
-  1. Only facts about the patient count (experiencer == patient).
-  2. Facts are grouped by name and ordered by turn (list order breaks ties).
-  3. If ANY fact for a name is PRESENT, the result is PRESENT. A later
-     "absent" never clears a symptom (cautious: rules can only raise).
-     Otherwise the latest fact wins, so an explicit ABSENT beats an earlier
-     UNCERTAIN, and a later UNCERTAIN replaces an earlier ABSENT.
-  4. onset / severity / duration are merged across the facts that share the
-     winning status: the latest value that is not "unknown" wins. This is how
-     the answer to "did it start suddenly?" completes an earlier fact.
-  5. A name with no facts is NOT in the result. Missing is not negative.
+Resolution rules:
+1. Patient scope: only facts where `experiencer == Experiencer.PATIENT` are included.
+2. Chronological ordering: facts are grouped by name and sorted by `turn` (preserving
+   insertion order on ties).
+3. Sticky presence: if any fact for a name has `Status.PRESENT`, the resolved status is
+   `PRESENT` (a later denial never clears an already-reported symptom). Otherwise, the
+   most recent status (`ABSENT` or `UNCERTAIN`) wins.
+4. Attribute merging: across facts sharing the winning status, the most recent known
+   value (not `"unknown"`) for `onset`, `severity`, and `duration` wins.
+5. Absence vs. unknown: facts with no records are omitted from the output dictionary.
 
-The function is pure: it never modifies the state it receives.
+All functions in this module are pure and do not mutate `state`.
 """
 
 from schema import (
@@ -30,7 +28,6 @@ from schema import (
     Status,
 )
 
-# attribute name -> the member that means "not known"
 _ATTRIBUTES = {
     "onset": Onset.UNKNOWN,
     "severity": Severity.UNKNOWN,
@@ -39,12 +36,10 @@ _ATTRIBUTES = {
 
 
 def effective_facts(state: CaseState) -> dict[FactName, Fact]:
-    """Return one resolved Fact per name the patient has reported."""
-    # Rule 1: facts about someone else (a father, a child) are not the patient's.
+    """Return one resolved `Fact` per `FactName` reported about the patient."""
     about_patient = [f for f in state.facts if f.experiencer == Experiencer.PATIENT]
 
-    # Rule 2: chronological order. sorted() is stable, so two facts with the
-    # same turn keep their order in the list.
+    # Python's sort is stable, preserving list order when turns are equal.
     chronological = sorted(about_patient, key=lambda f: f.turn)
 
     groups: dict[FactName, list[Fact]] = {}
@@ -55,13 +50,12 @@ def effective_facts(state: CaseState) -> dict[FactName, Fact]:
 
 
 def _resolve(group: list[Fact]) -> Fact:
-    """Collapse the chronological facts of ONE name into a single fact."""
+    """Collapse a chronological list of facts for a single `FactName` into one `Fact`."""
     winning = _winning_status(group)
     contributing = [f for f in group if f.status == winning]
 
-    # Base = the earliest contributing fact: it usually holds the patient's own
-    # description ("ma najamch netnaffes"), while later facts are often short
-    # answers ("yes"). The turn is the latest contributing turn.
+    # Retain the earliest contributing fact as base to preserve the patient's original
+    # verbatim evidence, while advancing `turn` and attributes to the latest values.
     base = contributing[0]
     return base.model_copy(
         update={
@@ -73,15 +67,14 @@ def _resolve(group: list[Fact]) -> Fact:
 
 
 def _winning_status(group: list[Fact]) -> Status:
-    # Rule 3: present beats everything, whatever the order.
+    """Determine the resolved status for a chronologically ordered fact group."""
     if any(f.status == Status.PRESENT for f in group):
         return Status.PRESENT
-    # Otherwise the latest statement wins (group is already chronological).
     return group[-1].status
 
 
 def _merged_attributes(facts: list[Fact]) -> dict:
-    """Rule 4: for each attribute, the latest known value among these facts."""
+    """Merge `onset`, `severity`, and `duration`, taking the latest known value for each."""
     merged = {}
     for attribute, unknown in _ATTRIBUTES.items():
         merged[attribute] = unknown

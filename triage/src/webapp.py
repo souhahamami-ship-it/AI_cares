@@ -1,38 +1,34 @@
-"""Web app (layer 1, step 16): the whole project in a browser.
+"""FastAPI web server for the clinical triage assistant.
 
+Usage:
     pip install fastapi uvicorn
-    python webapp.py                     keyword extractor, no key needed
     TRIAGE_LLM=groq GROQ_API_KEY=... python webapp.py
-    then open  http://127.0.0.1:8000
+    # Open http://127.0.0.1:8000
 
-What this file is: a thin SERVER around the pipeline of step 9. It contains no
-medical logic. For each request it does exactly what cli.py does for each line
-typed: call handle_message / handle_intake, look at result.action, and build
-the screen with texts + explanation. The only new idea is the session: the
-pipeline is stateless (state in, new state out), so the server keeps each
-patient's CaseState in memory between two requests.
+Architecture:
+    browser (web/app.js)  --JSON-->  webapp.py  -->  pipeline.handle_message / handle_intake
+                          <--JSON--             <--  build_explanation + localized texts
 
-    browser (web/app.js)  --JSON-->  this file  -->  pipeline (steps 1 to 9)
-                          <--JSON--              <--  texts + explanation (step 10)
+This module is a thin HTTP boundary around the stateless core pipeline. It contains no
+clinical rules or decision logic—its sole responsibilities are ephemeral in-memory session
+storage, input boundary validation, security headers, and projecting `TurnResult` into a
+UI-ready JSON view.
 
-Decisions behind this file
---------------------------
-1. SESSIONS LIVE IN MEMORY ONLY. Nothing is written to disk and nothing is
-   logged. A session expires after SESSION_TTL_SECONDS of silence, and it is
-   DELETED the moment the result is shown. The server never sends the state to
-   the browser: only a "view" (the question, or the final screen).
-2. THE BROWSER NEVER DECIDES. It sends text, intake answers and an optional
-   language. Levels, rules, texts and the explanation all come from the server.
-3. FAIL FAST: TRIAGE_LLM=groq without GROQ_API_KEY stops at startup. There is
-   no silent fallback to the keyword reader.
-4. LOCAL BY DEFAULT: it listens on 127.0.0.1 only. Putting it on the internet
-   needs HTTPS, rate limiting, a real session store and a legal review: see the
-   notes in the answer, not just this file.
-5. STRICT BROWSER RULES: a Content-Security-Policy that allows only our own
-   files, no cookies, no inline script, and `Cache-Control: no-store` on every
-   API answer.
-6. Every limit is enforced HERE (message length, age range, session count),
-   because the browser can always be bypassed.
+Security & privacy design:
+1. Ephemeral in-memory sessions: conversation state is never written to disk or logged.
+   Sessions expire after `SESSION_TTL_SECONDS` of inactivity and are purged immediately
+   once a final result is shown. Raw `CaseState` is never exposed to the browser.
+2. Server-side authority: the browser sends only user messages, intake answers, and
+   language preferences; all triage levels, rules, and localized copy originate from the
+   server.
+3. Fail-fast startup: missing credentials or invalid backend settings raise `RuntimeError`
+   at startup rather than silently degrading.
+4. Localhost binding by default: listens on `127.0.0.1` unless `HOST` is explicitly set.
+5. Strict browser hardening: enforces a restrictive Content-Security-Policy (`'self'` only,
+   no inline scripts, `frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, and
+   `Cache-Control: no-store` on all `/api/` endpoints.
+6. Server-side boundary enforcement: message length, age bounds, and concurrent session
+   limits are validated on the server regardless of client-side checks.
 """
 
 import json
@@ -49,6 +45,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from cli import build_extractor
+from decision import Level
 from effective_facts import effective_facts
 from explain import build_explanation
 from intake import IntakeAnswers, intake_needed
@@ -56,7 +53,6 @@ from llm_extractor import DEFAULT_MODEL
 from pipeline import Action, Pipeline, TurnResult, handle_intake, handle_message, load_pipeline
 from questions import OPEN_AGAIN_KEY, OPEN_QUESTION_KEY
 from schema import CaseState, Language
-from decision import Level
 from text import DEFAULT_LANGUAGE, Texts, get_text, load_texts
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,11 +74,11 @@ CSP = (
 
 
 # --------------------------------------------------------------------------
-# Interface strings (data, like the texts)
+# Localized UI strings loader
 # --------------------------------------------------------------------------
 
 def load_ui_strings(path: Path | str = UI_STRINGS_PATH) -> dict[str, dict[str, str]]:
-    """language code -> {key -> text}. Raises ValueError if a language lacks a key."""
+    """Load and validate UI chrome strings as `{language_code: {key: text}}`."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)["strings"]
     codes = [language.value for language in Language]
@@ -98,21 +94,22 @@ def load_ui_strings(path: Path | str = UI_STRINGS_PATH) -> dict[str, dict[str, s
 
 
 # --------------------------------------------------------------------------
-# Sessions: in memory, expiring, capped
+# Ephemeral thread-safe session store
 # --------------------------------------------------------------------------
 
 class SessionFullError(RuntimeError):
-    """Too many conversations at the same time."""
+    """Raised when active concurrent sessions reach `MAX_SESSIONS`."""
 
 
 class SessionStore:
-    """CaseStates in memory, keyed by an unguessable id. Thread-safe.
+    """Thread-safe, in-memory `CaseState` store with sliding TTL expiration and capacity cap."""
 
-    Nothing is persisted. `clock` is injectable so tests can move time.
-    """
-
-    def __init__(self, ttl: float = SESSION_TTL_SECONDS, max_sessions: int = MAX_SESSIONS,
-                 clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        ttl: float = SESSION_TTL_SECONDS,
+        max_sessions: int = MAX_SESSIONS,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self._ttl = ttl
         self._max = max_sessions
         self._clock = clock
@@ -124,7 +121,7 @@ class SessionStore:
             del self._items[session_id]
 
     def save(self, session_id: str | None, state: CaseState) -> str:
-        """Store `state` and return its id (a new id if `session_id` is None or unknown)."""
+        """Store a defensive copy of `state` and return its session token."""
         with self._lock:
             now = self._clock()
             self._purge(now)
@@ -136,7 +133,7 @@ class SessionStore:
             return session_id
 
     def get(self, session_id: str) -> CaseState | None:
-        """A copy of the state, or None if unknown or expired. Reading renews the session."""
+        """Retrieve a defensive copy of `state` and renew its TTL, or return `None` if expired."""
         with self._lock:
             now = self._clock()
             self._purge(now)
@@ -147,6 +144,7 @@ class SessionStore:
             return item[1].model_copy(deep=True)
 
     def delete(self, session_id: str) -> None:
+        """Remove a session immediately if present."""
         with self._lock:
             self._items.pop(session_id, None)
 
@@ -157,7 +155,7 @@ class SessionStore:
 
 
 # --------------------------------------------------------------------------
-# Requests and the view sent back
+# Request schemas and UI view projection
 # --------------------------------------------------------------------------
 
 class MessageIn(BaseModel):
@@ -165,12 +163,12 @@ class MessageIn(BaseModel):
 
     session_id: str | None = Field(default=None, max_length=100)
     message: str = Field(max_length=MAX_MESSAGE_CHARS)
-    lang: Language | None = None          # chosen BY HAND in the page
-    hint: Language | None = None          # the browser's language, used until the patient's is detected
+    lang: Language | None = None  # Explicitly selected UI language
+    hint: Language | None = None  # Browser locale fallback until conversation language is detected
 
 
 class IntakeIn(IntakeAnswers):
-    """The intake answers (validated by IntakeAnswers) plus the session and the language."""
+    """Validated intake submission paired with session and language context."""
 
     session_id: str = Field(max_length=100)
     lang: Language | None = None
@@ -186,7 +184,7 @@ def build_view(
     hint: Language | None,
     debug: bool,
 ) -> dict:
-    """What the page needs to draw the next screen. Never the CaseState itself."""
+    """Project a `TurnResult` into the JSON payload consumed by the frontend."""
     language = lang or result.state.language or hint or DEFAULT_LANGUAGE
     view: dict = {
         "session_id": session_id,
@@ -236,7 +234,7 @@ def build_view(
 
 
 # --------------------------------------------------------------------------
-# The app
+# FastAPI application factory
 # --------------------------------------------------------------------------
 
 def create_app(
@@ -244,10 +242,11 @@ def create_app(
     texts: Texts,
     ui_strings: Mapping[str, Mapping[str, str]],
     *,
-    llm_name: str = "demo",
+    llm_name: str = "groq",
     debug: bool = False,
     store: SessionStore | None = None,
 ) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
     store = store or SessionStore()
     app = FastAPI(title="AI Health Helper", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -265,7 +264,7 @@ def create_app(
     def respond(result: TurnResult, session_id: str | None, lang, hint) -> JSONResponse:
         if result.action == Action.SHOW_RESULT:
             if session_id:
-                store.delete(session_id)                      # the conversation is over: forget it
+                store.delete(session_id)
             session_id = None
         else:
             try:
@@ -313,32 +312,36 @@ def create_app(
     def delete_session(session_id: str):
         store.delete(session_id)
         return Response(status_code=204)
+
     @app.get("/")
     def index():
         return FileResponse(WEB_DIR / "index.html")
 
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
-    #app.state.store = store                                     # for tests
     return app
 
 
 def create_default_app(environ: Mapping[str, str] | None = None, client=None) -> FastAPI:
-    """The app configured from environment variables.
+    """Build the FastAPI application configured from environment variables.
 
-        TRIAGE_LLM          demo (default) or groq
-        GROQ_API_KEY        needed with groq (read by llm_extractor, never written anywhere)
-        GROQ_MODEL          default openai/gpt-oss-20b
-        GROQ_MODE           strict (default), best_effort or json_object
-        TRIAGE_DEBUG        1 adds a "debug" part to every answer (development only)
-        TRIAGE_SESSION_TTL  seconds of silence before a conversation is forgotten (default 1800)
-
-    Raises RuntimeError at startup if groq is chosen without a usable key.
+    Environment variables:
+        TRIAGE_LLM          Extractor backend (default: `groq`)
+        GROQ_API_KEY        Required Groq API key
+        GROQ_MODEL          Groq model ID (default: `openai/gpt-oss-20b`)
+        GROQ_MODE           Extraction mode: `strict` (default), `best_effort`, or `json_object`
+        TRIAGE_DEBUG        Set to `"1"` to include diagnostic state in API responses
+        TRIAGE_SESSION_TTL  Inactivity timeout in seconds (default: `1800`)
     """
     env = os.environ if environ is None else environ
     llm = env.get("TRIAGE_LLM", "groq").strip().lower()
-    if llm not in ("groq"):
+    if llm not in ("groq",):
         raise RuntimeError(f"TRIAGE_LLM must be 'groq', not {llm!r}")
-    extractor = build_extractor(llm, env.get("GROQ_MODEL", DEFAULT_MODEL), env.get("GROQ_MODE", "strict"), client)
+    extractor = build_extractor(
+        llm,
+        env.get("GROQ_MODEL", DEFAULT_MODEL),
+        env.get("GROQ_MODE", "strict"),
+        client,
+    )
     return create_app(
         load_pipeline(extractor),
         load_texts(),
@@ -352,5 +355,8 @@ def create_default_app(environ: Mapping[str, str] | None = None, client=None) ->
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(create_default_app(), host=os.environ.get("HOST", "127.0.0.1"),
-                port=int(os.environ.get("PORT", "8000")))
+    uvicorn.run(
+        create_default_app(),
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8000")),
+    )

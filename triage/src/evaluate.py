@@ -1,29 +1,30 @@
-"""Evaluation of an extractor on a labelled set (layer 1, after step 13).
+"""End-to-end evaluation harness for fact extractors against labeled clinical cases.
 
-    python evaluate.py                          the keyword stand-in (no key needed): a BASELINE
-    python evaluate.py --extractor groq         the real model (needs GROQ_API_KEY and `pip install groq`)
+Usage:
+    python evaluate.py --extractor groq
     python evaluate.py --extractor groq --language darija --verbose
     python evaluate.py --extractor groq --delay 1.0 --json results.json
 
-WHY: our automatic tests use a fake model, so they prove our CODE is right, not
-that the MODEL is. This script plays the labelled messages of data/eval_cases.json
-through the REAL pipeline (extractor -> verify -> facts -> rules -> decision) and
-counts the mistakes that matter.
+Purpose:
+    Unit tests exercise deterministic logic using stubbed extractors; this script runs
+    labeled cases from `data/eval_cases.json` through the full first-turn pipeline
+    (extractor -> verification -> effective facts -> rules -> decision) to measure
+    real-world model accuracy and safety.
 
-WHAT IT MEASURES, in order of seriousness
-  DANGEROUS (a patient could be under-triaged; exit code 1 if there is any)
-    missed_critical      a symptom that takes part in a critical rule was not read as PRESENT
-                         (missing, read as absent, read as uncertain, or attributed to someone else)
-    critical_detail_lost "sudden" or "severe" was expected for a symptom and not read
-    under_triage         the message alone should give EMERGENCY and the decision is lower
-  WARNINGS (noise, over-triage, wording)
-    missed, negation_error ("no chest pain" read as present), invented (a symptom nobody wrote),
-    detail_wrong, over_triage, evidence_rejected (the checkpoint dropped an invented quote),
-    extractor_failed
+Metrics (ordered by clinical severity):
+    Dangerous findings (under-triage risk; causes non-zero exit code 1):
+        - `missed_critical`: a symptom referenced by a critical rule was not extracted
+          as `PRESENT` (omitted, negated, uncertain, or attributed to another experiencer).
+        - `critical_detail_lost`: expected `sudden` onset or `severe` severity was missed.
+        - `under_triage`: a message expected to trigger immediate `EMERGENCY` scored lower.
+    Warnings (precision, noise, or over-triage issues):
+        - `missed`, `negation_error`, `invented`, `detail_wrong`, `over_triage`,
+          `evidence_rejected`, `extractor_failed`.
 
-A good score on a small set is NOT a proof of safety: the set has 46 messages
-written by an assistant. Add real (anonymised) messages, especially Darija.
-Labels and wording still need a clinician and native speakers.
+Note:
+    Passing a small synthetic benchmark does not certify clinical safety. Real-world
+    anonymized patient utterances (particularly in Darija) and clinician/native-speaker
+    review are required before production deployment.
 """
 
 import argparse
@@ -38,7 +39,6 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from decision import Decision, Level
-
 from effective_facts import effective_facts
 from llm_extractor import DEFAULT_MODEL, MODES, make_groq_client, make_groq_extractor
 from pipeline import Pipeline, handle_message, load_pipeline
@@ -50,15 +50,15 @@ DEFAULT_CASES_PATH = Path(__file__).resolve().parent.parent / "data" / "eval_cas
 
 
 # --------------------------------------------------------------------------
-# The labelled set
+# Labeled dataset schema
 # --------------------------------------------------------------------------
 
 class ExpectedFact(BaseModel):
-    """One label: a symptom the message says is present (or absent).
+    """Ground-truth symptom label for an evaluation case.
 
-    quote : the exact words of the message behind it (used to check the labels
-            themselves and to build a perfect "oracle" in the tests; the
-            evaluation compares names, statuses and details, not quotes)
+    Attributes:
+        quote: Verbatim substring in `message` supporting this label (validated at load time
+            to ensure label integrity and support deterministic oracle tests).
     """
     model_config = ConfigDict(extra="forbid")
 
@@ -77,7 +77,7 @@ class EvalCase(BaseModel):
     language: Language
     message: str = Field(min_length=1)
     facts: list[ExpectedFact]
-    emergency: bool           # with these facts alone, the rules must give a final EMERGENCY
+    emergency: bool  # True if these facts alone must trigger a final EMERGENCY decision
     tags: list[str] = []
 
     @model_validator(mode="after")
@@ -111,20 +111,21 @@ class EvalSet(BaseModel):
 
 
 def load_cases(path: Path | str = DEFAULT_CASES_PATH) -> EvalSet:
+    """Load and validate the labeled evaluation dataset."""
     with open(path, encoding="utf-8") as f:
         return EvalSet.model_validate(json.load(f))
 
 
 # --------------------------------------------------------------------------
-# Findings
+# Case grading & findings
 # --------------------------------------------------------------------------
 
 class Kind(str, Enum):
-    # dangerous
+    # Dangerous (under-triage risk)
     MISSED_CRITICAL = "missed_critical"
     CRITICAL_DETAIL_LOST = "critical_detail_lost"
     UNDER_TRIAGE = "under_triage"
-    # warnings
+    # Warnings (precision, extraction quality, or over-triage)
     MISSED = "missed"
     NEGATION_ERROR = "negation_error"
     INVENTED = "invented"
@@ -148,10 +149,7 @@ class Finding:
 
 
 def critical_names(ruleset: RuleSet) -> set[FactName]:
-    """Every symptom that appears in the conditions of a CRITICAL rule.
-
-    Computed from rules.json, so it stays right when the rules change.
-    """
+    """Derive all `FactName` symbols referenced by `CRITICAL` rules in `ruleset`."""
     names: set[FactName] = set()
 
     def walk(node) -> None:
@@ -174,13 +172,13 @@ def critical_names(ruleset: RuleSet) -> set[FactName]:
 
 @dataclass(frozen=True)
 class Judgement:
-    """What judge_case found for ONE case, plus the counts behind the percentages."""
+    """Per-case evaluation findings and denominator counts for aggregate metrics."""
 
     findings: tuple[Finding, ...]
-    critical_total: int       # expected PRESENT facts whose name is critical
-    critical_found: int       # ... read as present
-    negation_total: int       # expected ABSENT facts
-    negation_ok: int          # ... NOT read as present
+    critical_total: int  # Expected PRESENT facts referenced by critical rules
+    critical_found: int  # Expected critical facts extracted as PRESENT
+    negation_total: int  # Expected ABSENT facts
+    negation_ok: int     # Expected ABSENT facts not misread as PRESENT
 
 
 def judge_case(
@@ -190,10 +188,7 @@ def judge_case(
     issues: Iterable[Issue],
     critical: set[FactName],
 ) -> Judgement:
-    """Compare what the system understood with the labels. Pure: no extractor, no pipeline.
-
-    `facts` is effective_facts(state): one fact per name, about the patient only.
-    """
+    """Grade resolved patient facts and decision output against an `EvalCase`."""
     findings: list[Finding] = []
     critical_total = critical_found = negation_total = negation_ok = 0
     expected_names = {fact.name for fact in case.facts}
@@ -215,8 +210,13 @@ def judge_case(
                     if value != wanted:
                         matters = wanted in (Onset.SUDDEN, Severity.SEVERE)
                         kind = Kind.CRITICAL_DETAIL_LOST if matters else Kind.DETAIL_WRONG
-                        findings.append(Finding(kind, f"{expected.name.value}.{attribute}: expected "
-                                                      f"{wanted.value}, got {value.value}"))
+                        findings.append(
+                            Finding(
+                                kind,
+                                f"{expected.name.value}.{attribute}: expected "
+                                f"{wanted.value}, got {value.value}",
+                            )
+                        )
             else:
                 read_as = "missing" if got is None else got_status.value
                 kind = Kind.MISSED_CRITICAL if is_critical else Kind.MISSED
@@ -250,16 +250,16 @@ def judge_case(
 
 
 # --------------------------------------------------------------------------
-# Running a whole set
+# Benchmark runner
 # --------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class Outcome:
     case: EvalCase
     judgement: Judgement
-    read: dict[str, str]          # what the system understood: name -> status
+    read: dict[str, str]  # Resolved fact statuses: name -> status
     level: str | None
-    calls: int                    # extractor calls (2 means the pipeline retried)
+    calls: int            # Extractor invocations (>1 indicates verification retry)
     seconds: float
 
     @property
@@ -332,12 +332,7 @@ def evaluate(
     delay: float = 0.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> EvalReport:
-    """Play every case through the REAL first turn of the pipeline.
-
-    Same path as a patient's first message: extractor -> verify (with its one
-    retry) -> effective facts -> rules -> decision. `delay` waits between cases
-    (useful against a rate limit).
-    """
+    """Run each `EvalCase` through the first-turn pipeline and collect graded outcomes."""
     stats = {"calls": 0, "seconds": 0.0}
 
     def counted(message: str, state: CaseState):
@@ -349,7 +344,7 @@ def evaluate(
             stats["seconds"] += time.perf_counter() - started
 
     pipeline = pipeline or load_pipeline(counted)
-    if pipeline.extractor is not counted:                     # an injected pipeline keeps its own extractor
+    if pipeline.extractor is not counted:
         pipeline = Pipeline(pipeline.ruleset, pipeline.checklists, pipeline.lookup, counted, pipeline.max_questions)
     critical = critical_names(pipeline.ruleset)
 
@@ -361,19 +356,21 @@ def evaluate(
         result = handle_message(pipeline, CaseState(), case.message)
         facts = effective_facts(result.state)
         judgement = judge_case(case, facts, result.decision, result.issues, critical)
-        outcomes.append(Outcome(
-            case=case,
-            judgement=judgement,
-            read={name.value: fact.status.value for name, fact in facts.items()},
-            level=result.decision.level.value if result.decision.level else None,
-            calls=stats["calls"],
-            seconds=stats["seconds"],
-        ))
+        outcomes.append(
+            Outcome(
+                case=case,
+                judgement=judgement,
+                read={name.value: fact.status.value for name, fact in facts.items()},
+                level=result.decision.level.value if result.decision.level else None,
+                calls=stats["calls"],
+                seconds=stats["seconds"],
+            )
+        )
     return EvalReport(tuple(outcomes))
 
 
 # --------------------------------------------------------------------------
-# The report
+# Reporting & serialization
 # --------------------------------------------------------------------------
 
 def _pct(part: int, whole: int) -> str:
@@ -381,6 +378,7 @@ def _pct(part: int, whole: int) -> str:
 
 
 def format_report(report: EvalReport, verbose: bool = False) -> str:
+    """Render a human-readable summary report of evaluation metrics and findings."""
     t = report.totals
     lines = [
         "EVALUATION OF THE EXTRACTOR",
@@ -395,8 +393,10 @@ def format_report(report: EvalReport, verbose: bool = False) -> str:
         "BY LANGUAGE            cases  clean  dangerous  warnings  critical",
     ]
     for language, lt in sorted(report.by_language.items()):
-        lines.append(f"  {language:18} {lt.cases:5d}  {lt.clean:5d}  {lt.dangerous_findings:9d}  {lt.warnings:8d}  "
-                     f"{_pct(lt.critical_found, lt.critical_total)}")
+        lines.append(
+            f"  {language:18} {lt.cases:5d}  {lt.clean:5d}  {lt.dangerous_findings:9d}  {lt.warnings:8d}  "
+            f"{_pct(lt.critical_found, lt.critical_total)}"
+        )
 
     dangerous = report.dangerous
     lines += ["", f"DANGEROUS ERRORS ({len(dangerous)})"]
@@ -426,7 +426,7 @@ def format_report(report: EvalReport, verbose: bool = False) -> str:
 
 
 def report_to_dict(report: EvalReport) -> dict:
-    """A JSON-friendly version of the report, to save and compare runs."""
+    """Serialize an `EvalReport` into a JSON-compatible dictionary."""
     def totals(t: Totals) -> dict:
         return {field: getattr(t, field) for field in t.__dataclass_fields__}
 
@@ -450,27 +450,32 @@ def report_to_dict(report: EvalReport) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Command line
+# CLI entrypoint
 # --------------------------------------------------------------------------
 
-def main(argv: Sequence[str] | None = None, client=None, say: Callable[[str], None] = print,
-         sleep: Callable[[float], None] = time.sleep) -> int:
-    parser = argparse.ArgumentParser(description="Evaluate an extractor on the labelled set")
-    parser.add_argument("--extractor", default="groq", choices=["groq"], help="the extractor to evaluate")
+def main(
+    argv: Sequence[str] | None = None,
+    client=None,
+    say: Callable[[str], None] = print,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate an extractor on the labeled dataset")
+    parser.add_argument("--extractor", default="groq", choices=["groq"], help="extractor backend to evaluate")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--mode", choices=MODES, default="strict")
-    parser.add_argument("--cases", default=str(DEFAULT_CASES_PATH), help="path of the labelled set")
-    parser.add_argument("--language", choices=[language.value for language in Language], help="only this language")
-    parser.add_argument("--tag", help="only the cases with this tag (negation, critical, relative, injection, vague...)")
+    parser.add_argument("--cases", default=str(DEFAULT_CASES_PATH), help="path to the labeled dataset")
+    parser.add_argument("--language", choices=[language.value for language in Language], help="filter by language")
+    parser.add_argument("--tag", help="filter by case tag (e.g., negation, critical, relative, injection, vague)")
     parser.add_argument("--delay", type=float, default=0.0, help="seconds to wait between cases (rate limits)")
-    parser.add_argument("--verbose", action="store_true", help="also list the warnings and what was read")
-    parser.add_argument("--json", help="save the results in this file")
+    parser.add_argument("--verbose", action="store_true", help="include warnings and per-case extraction details")
+    parser.add_argument("--json", help="write JSON report to this path")
     args = parser.parse_args(argv)
+
     try:
-            extractor = make_groq_extractor(client or make_groq_client(), model=args.model, mode=args.mode)
+        extractor = make_groq_extractor(client or make_groq_client(), model=args.model, mode=args.mode)
     except RuntimeError as error:
-            say(f"Error: {error}")
-            return 2
+        say(f"Error: {error}")
+        return 2
 
     cases = load_cases(args.cases).cases
     if args.language:

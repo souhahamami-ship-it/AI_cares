@@ -1,52 +1,40 @@
-"""Guardrails (layer 1, step 11): check what an LLM rewrote, before a patient sees it.
+"""Deterministic output guardrails: validates LLM-rewritten patient guidance before display.
 
-Today every sentence on the final screen is fixed, reviewed text (step 10), so
-it is safe by construction. In step 14 the LLM may REWORD some lines. An LLM
-can do harm in ways nobody can predict: drop "190", add a medicine, name a
-disease, say "no need to worry", answer in the wrong language. This file is the
-code that stands between "the LLM rewrote this line" and "the patient sees it".
+Flow:
+    fixed line ---> LLM rewriter ---> check_line ---> approved rewrite
+                                           |
+                                     any finding?
+                                           |
+                                 fall back to fixed line
 
-        fixed line (step 10) ---> LLM rewrite ---> check_line ---> shown
-                                                       |
-                                                 any problem?
-                                                       |
-                                               the FIXED line is shown
+All validation checks are deterministic and compare candidate rewrites against the
+pre-reviewed fixed template line.
 
-The checks compare the rewrite with the FIXED line. Everything is plain code:
-no LLM, nothing to "trust".
+Design decisions:
+1. Line-by-line scope: structure, section order, and line count are fixed in code. The
+   rewriter can only paraphrase individual lines; it cannot add, drop, merge, or reorder lines.
+2. Strict surface boundaries: `EMERGENCY` screens are never rewritten. Titles, section
+   headings, verbatim patient quotes, emergency escalation lists, and disclaimers are
+   never rewritten. Only the "Why" and "What to do now" lines of `HIGH` or `LOW` screens
+   may be passed to the rewriter.
+3. Fail-safe fallback: any validation finding, exception, or empty/non-string output
+   automatically reverts to the fixed template line.
+4. Auditable rejections: `GuardedLine` records every `Finding` explaining why a rewrite
+   was rejected.
+5. Diff-based term checks: clinical/level terms are flagged only if newly introduced in
+   the rewrite (terms already present in the fixed line remain permitted).
 
-Decisions behind this file
---------------------------
-1. LINE BY LINE. The code decides which headings and lines exist. The LLM can
-   only reword a line; it can never add, remove, reorder or merge lines.
-2. The EMERGENCY screen is never rewritten. Neither are the title, the
-   headings, the patient's own quotes, the "call 190 if" lists, the operator
-   list or the disclaimer. Only the "Why" and "What to do now" lines of a HIGH
-   or LOW screen can be offered to the LLM.
-3. ANY failure falls back to the fixed line: a failed check, an exception,
-   an empty or non-text answer.
-4. The result says WHY a rewrite was rejected (a list of Findings), so tests
-   and logs can explain every rejection.
-5. NEW TERMS ONLY. A word is a problem only when the rewrite contains it and
-   the fixed line does not. ("stroke" is fine in a line that already says
-   "stroke".)
-6. An honest limit: code cannot prove that a reworded sentence is medically
-   faithful. The word lists below are a safety net, not a proof. The real
-   protection is the structure: line by line, fixed fallback, and an
-   EMERGENCY screen that is never rewritten.
-
-The checks (each one gives a Finding with a Problem):
-    EMPTY            nothing, or not a string
-    FORMATTING       a newline, or markup characters: * # ` < > [ ] { } | \\
-    WRONG_SCRIPT     Arabic letters in en/fr; no (or mostly Latin) letters in ar/darija
-    WRONG_LANGUAGE   an English line written in French, or the opposite
-    FORBIDDEN_TERM   a medication name or a dose (texts.find_forbidden)
-    NUMBERS_CHANGED  the set of numbers differs from the fixed line ("190", "48")
-    LEVEL_CHANGE     a new level word ("low", "urgence") or a reassurance ("no need to worry")
-    NEW_DIAGNOSIS    a new disease name, or "you have ..."
-    TOO_SHORT/TOO_LONG   outside half to double the fixed line, or over 300 characters
-    QUESTION_FORMAT  a question must contain exactly one "?" or "؟", at the end;
-                     a statement must contain none
+Validation checks (evaluated in order):
+    EMPTY            Non-string or whitespace-only output
+    FORMATTING       Newlines or markup characters: * # ` < > [ ] { } | \\
+    WRONG_SCRIPT     Arabic characters in en/fr, or missing/excessive Latin characters in ar/darija
+    WRONG_LANGUAGE   English text in a French screen, or vice versa
+    FORBIDDEN_TERM   Medication names or dosages (`text.find_forbidden`)
+    NUMBERS_CHANGED  Numeric token set differs from the fixed line (e.g., "190", "48")
+    LEVEL_CHANGE     Newly introduced urgency level words or false reassurance phrases
+    NEW_DIAGNOSIS    Newly introduced disease names or diagnostic phrasing ("you have ...")
+    TOO_SHORT / TOO_LONG  Length outside `[MIN_RATIO, MAX_RATIO]` of fixed line or > `MAX_CHARS`
+    QUESTION_FORMAT  Questions require a single trailing `?` or `؟`; statements require none
 """
 
 import re
@@ -60,17 +48,16 @@ from explain import Explanation
 from schema import Language
 from text import HEADING_STEPS, HEADING_WHY, Texts, find_forbidden, get_text
 
-MIN_RATIO = 0.5          # a rewrite may not be shorter than half of the fixed line...
-MAX_RATIO = 2.0          # ...nor longer than double
+MIN_RATIO = 0.5          # Minimum allowed character length ratio relative to fixed line
+MAX_RATIO = 2.0          # Maximum allowed character length ratio relative to fixed line
 MAX_CHARS = 300
-MAX_LATIN_SHARE = 0.3    # in an Arabic line, at most 30% Latin letters (room for "SAMU")
+MAX_LATIN_SHARE = 0.3    # Maximum Latin character share in Arabic/Darija text (allows "SAMU", etc.)
 FORMAT_CHARS = frozenset("*#`<>[]{}|\\\n\r")
-QUESTION_MARKS = ("?", "\u061f")        # ? and the Arabic question mark
+QUESTION_MARKS = ("?", "\u061f")  # ASCII and Arabic question marks
 
 
 # --------------------------------------------------------------------------
-# The word lists (complete). Matching ignores case and accents, and uses
-# whole words only ("low" does not match "slow" or "below").
+# Term lists and script markers (case- and accent-insensitive whole-word matching)
 # --------------------------------------------------------------------------
 
 LEVEL_TERMS = (
@@ -95,7 +82,6 @@ DIAGNOSIS_TERMS = (
     "سرطان", "التهاب السحايا", "ذبحة", "التهاب رئوي", "سكتة دماغية", "جلطة دماغية", "تم تشخيص",
 )
 
-# Small word lists to tell an English line from a French one.
 EN_MARKERS = frozenset({"the", "and", "is", "are", "you", "your", "of", "to", "with", "that", "this", "it"})
 FR_MARKERS = frozenset({"le", "la", "les", "un", "une", "des", "du", "de", "est", "et", "pour", "avec", "que", "qui"})
 
@@ -103,7 +89,7 @@ _ARABIC = re.compile(r"[\u0600-\u06FF]")
 
 
 # --------------------------------------------------------------------------
-# The results (complete)
+# Result types
 # --------------------------------------------------------------------------
 
 class Problem(str, Enum):
@@ -122,7 +108,7 @@ class Problem(str, Enum):
 
 @dataclass(frozen=True)
 class Finding:
-    """One reason to reject a rewrite."""
+    """A single validation failure explaining why a candidate rewrite was rejected."""
 
     problem: Problem
     detail: str
@@ -130,11 +116,12 @@ class Finding:
 
 @dataclass(frozen=True)
 class GuardedLine:
-    """What guard_line decided for one line.
+    """Outcome of validating a single rewritten line.
 
-    text     : what to SHOW (the rewrite if it passed, the fixed line if not)
-    accepted : True only when the rewrite passed every check
-    problems : why it was rejected (empty when accepted)
+    Attributes:
+        text: Approved rewrite if `accepted` is True, otherwise the original `fixed` line.
+        accepted: Whether the candidate rewrite passed all validation checks.
+        problems: Tuple of `Finding` records when rejected; empty when accepted.
     """
 
     text: str
@@ -144,40 +131,34 @@ class GuardedLine:
 
 @dataclass(frozen=True)
 class RewriteResult:
-    """What rewrite_explanation returns: the explanation to show, and one
-    GuardedLine per line that was offered to the rewriter."""
+    """Outcome of running `rewrite_explanation`, containing the safe explanation and line attempts."""
 
     explanation: Explanation
     attempts: tuple[GuardedLine, ...]
 
 
-# (fixed line, language) -> the rewritten line.  Step 14 plugs the LLM in here.
+# Callable signature for line rewriters: (fixed_line, language) -> candidate_rewrite
 Rewriter = Callable[[str, Language], str]
 
 
 # --------------------------------------------------------------------------
-# Helpers (complete: read them, you do not have to write them)
+# Text normalization and script/language checks
 # --------------------------------------------------------------------------
 
 def _fold(text: str) -> str:
-    """Lowercase and drop accents / Arabic diacritics, for comparisons."""
+    """Lowercase text and strip Unicode accents and Arabic diacritics."""
     decomposed = unicodedata.normalize("NFKD", text.casefold())
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def has_term(text: str, term: str) -> bool:
-    """Is `term` in `text` as whole word(s), ignoring case and accents?"""
+    """Return True if `term` appears in `text` as a whole word/phrase, ignoring case and accents."""
     pattern = r"(?<!\w)" + re.escape(_fold(term)) + r"(?!\w)"
     return re.search(pattern, _fold(text)) is not None
 
 
 def language_problem(text: str, language: Language) -> Finding | None:
-    """Is `text` written in the wrong script or the wrong language? None = fine.
-
-    ar / darija : must contain Arabic letters, and at most MAX_LATIN_SHARE Latin ones.
-    en / fr     : must contain NO Arabic letter; and an English line may not
-                  look French (and the opposite) by the marker words above.
-    """
+    """Validate script and language alignment for `text`, returning a `Finding` if mismatched."""
     arabic = len(_ARABIC.findall(text))
     latin = sum(1 for ch in text if ch.isalpha() and not _ARABIC.match(ch))
     if language in (Language.AR, Language.DARIJA):
@@ -199,46 +180,18 @@ def language_problem(text: str, language: Language) -> Finding | None:
 
 
 # --------------------------------------------------------------------------
-# YOUR PART
-#    Pure functions: never modify the arguments, never raise on bad input.
+# Line and explanation guards
 # --------------------------------------------------------------------------
 
 def extract_numbers(text: str) -> set[str]:
-    """The set of numbers written in `text`, as canonical strings.
-
-        "Call 190 (SAMU) now."          -> {"190"}
-        "within 48 hours"               -> {"48"}
-        "٤٨ ساعة"  (Arabic digits)      -> {"48"}      same number, another script
-        "007"                           -> {"7"}        no leading zeros
-        "190 and 190"                   -> {"190"}      a set: repeats vanish
-        "1.5"                           -> {"1", "5"}   (a decimal is two numbers: fine)
-        "no digits here"                -> set()
-
-    Hints:
-      - re.findall(r"\\d+", text): in Python 3, \\d also matches Arabic-Indic digits.
-      - int("٤٨") == 48, so str(int(m)) gives the canonical form.
-    """
-    numbers = re.findall(r"\d+", text)
-    set_numbers = {str(int(num)) for num in numbers}
-    return set_numbers
+    """Extract all numeric tokens as canonical base-10 strings (handles Western and Arabic-Indic digits)."""
+    return {str(int(num)) for num in re.findall(r"\d+", text)}
 
 
 def new_terms(fixed: str, candidate: str, terms: Iterable[str]) -> list[str]:
-    """The terms that are in `candidate` but NOT in `fixed` (decision 5).
+    """Return terms from `terms` that appear in `candidate` but were not present in `fixed`."""
+    return [term for term in terms if has_term(candidate, term) and not has_term(fixed, term)]
 
-    Use has_term for both (it ignores case and accents and matches whole words).
-    Keep the order of `terms`.
-
-        fixed = "Go to an emergency department today."
-        candidate = "This is an emergency, go today."
-        new_terms(fixed, candidate, ["emergency", "low"])  ->  []      (already in the fixed line)
-
-        fixed = "Let the patient rest."
-        candidate = "This is a low risk situation."
-        new_terms(fixed, candidate, ["emergency", "low"])  ->  ["low"]
-    """
-    new_terms_list = [term for term in terms if has_term(candidate, term) and not has_term(fixed, term)]
-    return new_terms_list
 
 def check_line(
     fixed: str,
@@ -246,68 +199,37 @@ def check_line(
     language: Language,
     is_question: bool = False,
 ) -> tuple[Finding, ...]:
-    """Run every check. Returns ALL the findings (empty tuple = the rewrite is fine).
-
-    1. If candidate is not a string, or blank: return ONE Finding(EMPTY, ...) and stop.
-    2. text = candidate.strip(). Then run ALL the checks below (do not stop at
-       the first problem) and collect the findings, in this order:
-         FORMATTING       any character of FORMAT_CHARS in text
-         WRONG_SCRIPT / WRONG_LANGUAGE   language_problem(text, language), if not None
-         FORBIDDEN_TERM   one Finding per item of find_forbidden(text)
-         NUMBERS_CHANGED  extract_numbers(fixed) != extract_numbers(text)
-         LEVEL_CHANGE     new_terms(fixed, text, LEVEL_TERMS + REASSURING_TERMS) not empty
-         NEW_DIAGNOSIS    new_terms(fixed, text, DIAGNOSIS_TERMS) not empty
-         TOO_LONG         len(text) > MAX_CHARS or len(text) > MAX_RATIO * len(fixed)
-         TOO_SHORT        len(text) < MIN_RATIO * len(fixed)
-         QUESTION_FORMAT  marks = how many characters of text are in QUESTION_MARKS;
-                          a question (is_question=True) needs marks == 1 AND
-                          text.endswith(QUESTION_MARKS); a statement needs marks == 0.
-    The `detail` of a Finding is a short human-readable string.
-
-    Hint: build a list `findings`, append to it, and return tuple(findings).
-    """
-    findings = []
-
-    # Check if candidate is a string and not blank
+    """Validate `candidate` against `fixed` and return all detected `Finding` violations."""
     if not isinstance(candidate, str) or not candidate.strip():
-        findings.append(Finding(Problem.EMPTY, "candidate is not a string or is blank"))
-        return tuple(findings)
+        return (Finding(Problem.EMPTY, "candidate is not a string or is blank"),)
 
+    findings: list[Finding] = []
     text = candidate.strip()
 
-    # Check for formatting issues
     if any(char in FORMAT_CHARS for char in text):
         findings.append(Finding(Problem.FORMATTING, "contains formatting characters"))
 
-    # Check for wrong script or language
     lang_problem = language_problem(text, language)
     if lang_problem:
         findings.append(lang_problem)
 
-    # Check for forbidden terms
-    forbidden_terms = find_forbidden(text)
-    for term in forbidden_terms:
+    for term in find_forbidden(text):
         findings.append(Finding(Problem.FORBIDDEN_TERM, f"contains forbidden term: {term}"))
 
-    # Check for numbers changed
     if extract_numbers(fixed) != extract_numbers(text):
         findings.append(Finding(Problem.NUMBERS_CHANGED, "numbers changed"))
 
-    # Check for level change
     if new_terms(fixed, text, LEVEL_TERMS + REASSURING_TERMS):
         findings.append(Finding(Problem.LEVEL_CHANGE, "level change detected"))
 
-    # Check for new diagnosis
     if new_terms(fixed, text, DIAGNOSIS_TERMS):
         findings.append(Finding(Problem.NEW_DIAGNOSIS, "new diagnosis detected"))
 
-    # Check for length issues
     if len(text) > MAX_CHARS or len(text) > MAX_RATIO * len(fixed):
         findings.append(Finding(Problem.TOO_LONG, "text is too long"))
     if len(text) < MIN_RATIO * len(fixed):
         findings.append(Finding(Problem.TOO_SHORT, "text is too short"))
 
-    # Check question format
     marks = sum(1 for char in text if char in QUESTION_MARKS)
     if is_question:
         if marks != 1 or not text.endswith(QUESTION_MARKS):
@@ -325,17 +247,11 @@ def guard_line(
     language: Language,
     is_question: bool = False,
 ) -> GuardedLine:
-    """Decide what to SHOW for one line (decision 3).
-
-    findings = check_line(...)
-      - any finding -> GuardedLine(text=fixed, accepted=False, problems=findings)
-      - none        -> GuardedLine(text=candidate.strip(), accepted=True)
-    """
+    """Validate `candidate` and return a `GuardedLine` falling back to `fixed` on any violation."""
     findings = check_line(fixed, candidate, language, is_question)
     if findings:
         return GuardedLine(text=fixed, accepted=False, problems=findings)
-    else:
-        return GuardedLine(text=candidate.strip(), accepted=True)
+    return GuardedLine(text=candidate.strip(), accepted=True)
 
 
 def rewrite_explanation(
@@ -343,41 +259,28 @@ def rewrite_explanation(
     texts: Texts,
     rewriter: Rewriter,
 ) -> RewriteResult:
-    """Offer the rewritable lines of an explanation to `rewriter`, through the guard.
+    """Safely rewrite eligible sections of an `Explanation` through `guard_line`.
 
-    Rules:
-      - An EMERGENCY explanation is returned UNCHANGED, with no attempts, and
-        the rewriter is never called (decision 2).
-      - For HIGH and LOW, only the lines of two sections are offered: the one
-        whose heading is get_text(texts, HEADING_WHY, explanation.language) and
-        the one whose heading is get_text(texts, HEADING_STEPS, explanation.language).
-        Never a section with quoted=True.
-        Every other section is kept exactly as it is.
-      - For each offered line:
-            try:   candidate = rewriter(fixed_line, explanation.language)
-            except Exception:   candidate = None        (decision 3)
-            guarded = guard_line(fixed_line, candidate, explanation.language)
-        use guarded.text as the new line, and record `guarded` in the attempts.
-      - The number and the order of the lines never change (decision 1).
-    Return RewriteResult(new explanation, tuple of attempts).
-
-    Hint: dataclasses.replace(section, lines=...) and replace(explanation,
-    sections=...) build modified copies of the frozen dataclasses (`replace`
-    is already imported).
+    `EMERGENCY` explanations are returned untouched without invoking `rewriter`.
+    For `HIGH` and `LOW`, only non-quoted "Why" and "What to do now" lines are
+    passed to `rewriter`; any error or validation failure falls back to the fixed line.
     """
     if explanation.level == Level.EMERGENCY:
         return RewriteResult(explanation, ())
+
     language = explanation.language
     rewritable = {
         get_text(texts, HEADING_WHY, language),
         get_text(texts, HEADING_STEPS, language),
     }
     sections = []
-    attempts = []    
+    attempts = []
+
     for section in explanation.sections:
         if section.quoted or section.heading not in rewritable:
             sections.append(section)
             continue
+
         lines = []
         for fixed_line in section.lines:
             try:
@@ -388,4 +291,5 @@ def rewrite_explanation(
             attempts.append(guarded)
             lines.append(guarded.text)
         sections.append(replace(section, lines=tuple(lines)))
+
     return RewriteResult(replace(explanation, sections=tuple(sections)), tuple(attempts))

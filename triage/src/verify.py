@@ -1,63 +1,54 @@
-"""Verification (layer 1, step 8): the checkpoint for everything the LLM says.
+"""Extraction verification layer: validates, grounds, and normalizes untrusted LLM output.
 
-What goes in:   `raw`     what the LLM extractor returned, ALREADY PARSED
-                          (turning its text into Python objects is step 13)
-                `message` the patient's message, exactly as typed
-                `turn`    the turn number of that message
-What comes out: a Verified: clean Facts, a list of Issues, and whether the
-                output was usable at all.
+Flow:
+    patient message -> LLM extractor -> raw dict (untrusted)
+                                           |
+                                   verify_extraction
+                                           |
+                      Verified(facts, issues, usable, language, reporter)
 
-        patient message -> [LLM extractor, step 13] -> raw (UNTRUSTED)
-                                      |
-                              verify_extraction        <-- this file
-                                      |
-                       clean Facts + a report of what was dropped or repaired
-
-The expected shape of `raw`  (any extra key anywhere is IGNORED, never read):
+Expected input shape (extra keys are ignored):
     {
       "language": "fr",                 # optional: en / fr / ar / darija
       "reporter": "other",              # optional: self / other
       "facts": [
         {
-          "name": "fever",                          # a FactName
+          "name": "fever",                          # FactName member
           "status": "present",                      # present / absent / uncertain
-          "evidence": "de la fièvre",               # a quote from the message
+          "evidence": "de la fièvre",               # verbatim quote from message
           "onset": "sudden",                        # optional
           "severity": "severe",                     # optional
-          "duration": {"amount": 1, "unit": "day"}, # optional, NEVER a bucket
-          "experiencer": "patient"                  # optional (default patient)
+          "duration": {"amount": 1, "unit": "day"}, # optional structured quantity
+          "experiencer": "patient"                  # optional (defaults to patient)
         }
       ]
     }
 
-One honest limit: verification proves that the QUOTE exists. It cannot prove
-that the STATUS is right ("no chest pain" read as chest_pain present, with a
-real quote, passes). That is why the most critical answers go through the
-dictionary of step 6, and why the test plan has negation cases.
+Scope boundary:
+    Verification enforces structural validity, closed vocabularies, and verbatim quote
+    grounding against the user's message. Semantic negation polarity ("no chest pain"
+    misclassified as present with a valid quote) cannot be caught by string matching alone
+    and is mitigated via deterministic short-answer parsing and negation test suites.
 
-Decisions behind this file
---------------------------
-1. The LLM output is untrusted DATA. The code sets source=CHAT and the turn
-   itself. A "level" key (or any other key) can carry nothing: it is never read.
-2. Two kinds of failure. A whole output that is not an object, or has no list
-   of facts, is NOT USABLE. Otherwise facts are checked ONE BY ONE: a bad fact
-   never poisons the good ones.
-3. Evidence: first an exact substring of the message. If that fails, a
-   tolerant search (case, accents, punctuation, spacing) that returns the REAL
-   span of the message, so the stored evidence is always the patient's own
-   words. Still not found: the fact is DROPPED (invented).
-4. Guiding principle: degrade toward "unknown", never hide a real symptom.
-      evidence not found                    -> fact dropped
-      bad status                            -> fact dropped (a guess could hide a symptom)
-      unknown name, status present/uncertain-> repaired to other_complaint
-      unknown name, status absent           -> dropped (denying something unknown is harmless)
-      bad onset / severity / duration       -> fact kept, that detail = unknown
-      bad experiencer                       -> patient
-5. Durations are converted HERE, in code, from {"amount", "unit"}. The LLM
-   never chooses a bucket. A bucket given directly is not accepted.
-6. retry_recommended: the output was unusable, or a fact was dropped as
-   wrong. The pipeline retries once, then keeps what survived. Repairs and
-   harmless drops do not trigger a retry.
+Design decisions:
+1. Zero trust in model metadata: `source` (`Source.CHAT`) and `turn` are stamped by code;
+   any model-emitted triage level or extra fields are ignored.
+2. Fault isolation: non-dict payloads or missing `facts` lists fail as `usable=False`;
+   otherwise facts are validated independently so one malformed item never drops valid ones.
+3. Verbatim evidence grounding: requires an exact substring match first, falling back to
+   accent-, case-, punctuation-, and whitespace-insensitive alignment mapped back to the
+   exact character span in `message`. Unmatched quotes are dropped as hallucinations.
+4. Fail-safe degradation toward `unknown`:
+     - Missing/unmatched evidence            -> drop fact
+     - Invalid status                        -> drop fact (never guess polarity)
+     - Unknown symptom name (present/uncertain) -> repair to `FactName.OTHER_COMPLAINT`
+     - Unknown symptom name (absent)         -> drop harmlessly
+     - Invalid onset / severity / duration   -> keep fact, reset attribute to `unknown`
+     - Invalid experiencer                   -> keep fact, default to `Experiencer.PATIENT`
+5. Deterministic duration bucketing: raw `{"amount", "unit"}` quantities are converted
+   to `Duration` buckets in code; direct bucket strings from the LLM are rejected.
+6. Targeted retry signal: `retry_recommended` is True only when the payload is unusable
+   or a fact was dropped due to an extraction error (harmless repairs do not trigger retries).
 """
 
 import math
@@ -78,43 +69,42 @@ from schema import (
     Status,
 )
 
-MAX_FACTS = 30          # more than the whole vocabulary: the rest is ignored
+MAX_FACTS = 30  # Upper bound on extracted facts per turn; excess items are ignored
 
-# unit -> minutes. (The extractor prompt of step 13 asks for English units.)
+# Conversion factors from normalized unit strings to minutes
 UNIT_MINUTES = {
     "minute": 1, "minutes": 1, "min": 1, "mins": 1,
     "hour": 60, "hours": 60, "hr": 60, "hrs": 60,
     "day": 24 * 60, "days": 24 * 60,
     "week": 7 * 24 * 60, "weeks": 7 * 24 * 60,
-    "month": 30 * 24 * 60, "months": 30 * 24 * 60,      # a month is 30 days
-    "year": 365 * 24 * 60, "years": 365 * 24 * 60,      # a year is 365 days
+    "month": 30 * 24 * 60, "months": 30 * 24 * 60,
+    "year": 365 * 24 * 60, "years": 365 * 24 * 60,
 }
 
 
 # --------------------------------------------------------------------------
-# The result (complete)
+# Verification result and issue types
 # --------------------------------------------------------------------------
 
 class IssueKind(str, Enum):
-    # the whole output is unusable
+    # Payload-level failures (unusable)
     NOT_AN_OBJECT = "not_an_object"
     NO_FACTS_LIST = "no_facts_list"
-    # a fact was dropped because it was wrong (-> retry recommended)
+    # Fact-level drops due to extraction errors (triggers retry recommendation)
     FACT_NOT_AN_OBJECT = "fact_not_an_object"
     BAD_NAME = "bad_name"
     BAD_STATUS = "bad_status"
     EVIDENCE_NOT_FOUND = "evidence_not_found"
     TOO_MANY_FACTS = "too_many_facts"
-    # a fact was dropped, harmlessly (no retry)
+    # Harmless drops (no retry)
     UNKNOWN_NAME_IGNORED = "unknown_name_ignored"
-    # a fact was kept but repaired (no retry)
+    # In-place repairs (no retry)
     UNKNOWN_NAME_REPAIRED = "unknown_name_repaired"
     DETAIL_RESET = "detail_reset"
     BAD_LANGUAGE = "bad_language"
     BAD_REPORTER = "bad_reporter"
 
 
-# issues that mean "something the LLM said was wrong and is gone"
 RETRY_KINDS = frozenset({
     IssueKind.NOT_AN_OBJECT,
     IssueKind.NO_FACTS_LIST,
@@ -128,10 +118,12 @@ RETRY_KINDS = frozenset({
 
 @dataclass(frozen=True)
 class Issue:
-    """One thing that was dropped or repaired, and why.
+    """Audit record describing a dropped or repaired item during verification.
 
-    index  : position of the fact in raw["facts"], or None for a whole-output issue
-    detail : a short human-readable explanation (for logs and tests)
+    Attributes:
+        index: Zero-based position in `raw["facts"]`, or `None` for payload-level issues.
+        kind: Categorized verification issue code.
+        detail: Human-readable explanation for logging and diagnostics.
     """
 
     index: int | None
@@ -141,7 +133,7 @@ class Issue:
 
 @dataclass(frozen=True)
 class Verified:
-    """What verify_extraction returns."""
+    """Sanitized output produced by `verify_extraction`."""
 
     facts: tuple[Fact, ...]
     issues: tuple[Issue, ...]
@@ -151,16 +143,16 @@ class Verified:
 
     @property
     def retry_recommended(self) -> bool:
+        """True if the payload was unusable or a fact had to be dropped due to an error."""
         return (not self.usable) or any(i.kind in RETRY_KINDS for i in self.issues)
 
 
 # --------------------------------------------------------------------------
-# Helpers (complete: read them, you do not have to write them)
+# Normalization and enum helpers
 # --------------------------------------------------------------------------
 
 def _parse_enum(value, enum_cls):
-    """"Present " -> Status.PRESENT. Returns None for anything that is not a
-    string naming a member (None, a number, a typo...)."""
+    """Parse a case- and whitespace-insensitive string into `enum_cls`, or return `None`."""
     if not isinstance(value, str):
         return None
     try:
@@ -170,30 +162,23 @@ def _parse_enum(value, enum_cls):
 
 
 def _normalize_with_map(text: str) -> tuple[str, list[int]]:
-    """Normalize `text` for a tolerant comparison AND remember where each
-    normalized character came from.
+    """Normalize `text` and return `(normalized_str, origin_indices)`.
 
-    Returns (normalized, origin) where origin[i] is the index, in the ORIGINAL
-    text, of normalized[i]. That lets us cut the REAL words out of the message
-    after finding a match in the normalized version.
-
-    Normalizing means: lowercase, drop accents and Arabic diacritics, drop
-    punctuation and symbols, turn any run of spaces or dashes into one space.
-        "Il a de la FIÈVRE!"  ->  "il a de la fievre"
-        "can't"               ->  "cant"
+    `origin_indices[i]` maps each character in `normalized_str` back to its index in
+    the original `text`, enabling tolerant matching to extract exact verbatim spans.
     """
     chars: list[str] = []
     origin: list[int] = []
     for i, ch in enumerate(text):
         for piece in unicodedata.normalize("NFKD", ch.casefold()):
             category = unicodedata.category(piece)
-            if unicodedata.combining(piece) or piece == "\u0640":   # accents, tatweel
+            if unicodedata.combining(piece) or piece == "\u0640":  # Combining marks and Arabic tatweel
                 continue
-            if piece.isspace() or category == "Pd":                 # spaces and dashes
+            if piece.isspace() or category == "Pd":                # Collapse whitespace and dashes
                 if chars and chars[-1] != " ":
                     chars.append(" ")
                     origin.append(i)
-            elif category[0] in "PS":                               # ! ? . , ' emoji ...
+            elif category[0] in "PS":                              # Strip punctuation and symbols
                 continue
             else:
                 chars.append(piece)
@@ -205,34 +190,11 @@ def _normalize_with_map(text: str) -> tuple[str, list[int]]:
 
 
 # --------------------------------------------------------------------------
-# YOUR PART
-#    Pure functions: never modify the arguments, never raise on bad LLM data.
+# Core verification functions
 # --------------------------------------------------------------------------
 
 def duration_bucket(amount: object, unit: object) -> Duration:
-    """Convert {"amount": 30, "unit": "minute"} into a Duration bucket.
-
-        under 60 minutes                         -> UNDER_1H
-        60 minutes up to (not including) 24 h    -> H1_TO_24H
-        24 h up to and INCLUDING 7 days          -> D1_TO_7D
-        more than 7 days                         -> OVER_7D
-
-    Returns Duration.UNKNOWN (and NEVER raises) when:
-      - amount is not a real number: None, "3" (a string), True/False (a bool
-        is an int in Python: reject it on purpose), NaN, infinity;
-      - amount is zero or negative;
-      - unit is not a string, or not a key of UNIT_MINUTES (compare after
-        .strip().lower(), so " Days " works).
-
-    Examples:  (30, "minute") -> UNDER_1H      (60, "minutes") -> H1_TO_24H
-               (24, "hours") -> D1_TO_7D       (7, "days") -> D1_TO_7D
-               (8, "days") -> OVER_7D          (0.5, "hour") -> UNDER_1H
-
-    Hints:
-      - isinstance(amount, bool) must be checked BEFORE isinstance(amount, (int, float)).
-      - math.isfinite() rejects NaN and infinity.
-      - minutes = amount * UNIT_MINUTES[unit]; then compare with 60, 24 * 60, 7 * 24 * 60.
-    """
+    """Convert a structured `(amount, unit)` pair into a `Duration` bucket, or `Duration.UNKNOWN`."""
     if isinstance(amount, bool) or not isinstance(amount, (int, float)):
         return Duration.UNKNOWN
     if not math.isfinite(amount) or amount <= 0:
@@ -251,51 +213,32 @@ def duration_bucket(amount: object, unit: object) -> Duration:
     if minutes <= 7 * 24 * 60:
         return Duration.D1_TO_7D
     return Duration.OVER_7D
+
+
 def find_evidence(evidence: object, message: str) -> str | None:
-    """Return the REAL words of `message` that the quote refers to, or None.
+    """Locate `evidence` within `message` and return the exact verbatim substring, or `None`.
 
-    Rules, in this order:
-      1. evidence must be a string; strip it. Empty -> None.
-      2. It must contain at least one letter or digit (str.isalnum() on a
-         character). A quote like "." or "!!!" is not evidence -> None.
-      3. If the stripped quote is an exact substring of the message, return it.
-      4. Otherwise search in the normalized versions:
-             norm_message, origin = _normalize_with_map(message)
-             norm_quote, _        = _normalize_with_map(quote)
-         If norm_quote is empty, or not found in norm_message -> None.
-         If found at position `start`, the real words are the part of `message`
-         from origin[start] to origin[start + len(norm_quote) - 1] INCLUDED.
-         Return message[first:last + 1].
-    The result is therefore ALWAYS a substring of the message.
-
-    Examples (message = "Il a de la fièvre!"):
-        "de la fièvre"   -> "de la fièvre"    (exact)
-        "DE LA FIEVRE"   -> "de la fièvre"    (tolerant: the real words come back)
-        "il a mal"       -> None              (invented)
-        "!!!"            -> None
+    Checks exact substring match first, then falls back to normalized alignment mapped
+    back to the original message span. Rejects non-strings and punctuation-only quotes.
     """
     if not isinstance(evidence, str):
         return None
-    else:
-        stripped_evidence = evidence.strip()
-        if not stripped_evidence:
-            return None
-        if not any(c.isalnum() for c in stripped_evidence):
-            return None
-        if stripped_evidence in message:
-            return stripped_evidence
-        norm_message, origin = _normalize_with_map(message)
-        norm_quote, _ = _normalize_with_map(stripped_evidence)
-        if not norm_quote:
-            return None
-        start = norm_message.find(norm_quote)
-        if start == -1:
-            return None
-        first = origin[start]
-        last = origin[start + len(norm_quote) - 1]
-        return message[first:last + 1]    
+    stripped_evidence = evidence.strip()
+    if not stripped_evidence or not any(c.isalnum() for c in stripped_evidence):
+        return None
+    if stripped_evidence in message:
+        return stripped_evidence
 
-   
+    norm_message, origin = _normalize_with_map(message)
+    norm_quote, _ = _normalize_with_map(stripped_evidence)
+    if not norm_quote:
+        return None
+    start = norm_message.find(norm_quote)
+    if start == -1:
+        return None
+    first = origin[start]
+    last = origin[start + len(norm_quote) - 1]
+    return message[first:last + 1]
 
 
 def _verify_fact(
@@ -304,38 +247,7 @@ def _verify_fact(
     message: str,
     turn: int,
 ) -> tuple[Fact | None, list[Issue]]:
-    """Check ONE raw fact. Returns (the Fact or None if dropped, the issues).
-
-    Check in this order, and STOP at the first drop:
-      1. raw is not a dict                   -> drop, FACT_NOT_AN_OBJECT
-      2. status = _parse_enum(raw.get("status"), Status)
-         None                                -> drop, BAD_STATUS
-      3. quote = find_evidence(raw.get("evidence"), message)
-         None                                -> drop, EVIDENCE_NOT_FOUND
-      4. name: raw.get("name") must be a non-blank string, else drop, BAD_NAME.
-         name = _parse_enum(raw_name, FactName)
-         if None (not in the vocabulary):
-             status is ABSENT  -> drop, UNKNOWN_NAME_IGNORED
-             otherwise         -> name = FactName.OTHER_COMPLAINT, keep the fact,
-                                  add an UNKNOWN_NAME_REPAIRED issue
-      5. details. For onset (Onset) and severity (Severity):
-             key missing or None   -> UNKNOWN, no issue
-             valid member          -> use it
-             anything else         -> UNKNOWN + a DETAIL_RESET issue
-         For duration:
-             key missing or None   -> Duration.UNKNOWN, no issue
-             a dict                -> duration_bucket(value.get("amount"), value.get("unit"))
-             anything else (a string, a bucket name, a number) -> UNKNOWN
-             if the key was present and the result is UNKNOWN -> DETAIL_RESET issue
-      6. experiencer: missing / None -> PATIENT; a valid member -> use it;
-         anything else -> PATIENT + a DETAIL_RESET issue.
-      7. Build the Fact:
-             Fact(name=..., status=..., onset=..., severity=..., duration=...,
-                  experiencer=..., evidence=quote, source=Source.CHAT, turn=turn)
-         Never read source, turn or any other key from `raw`.
-
-    Every Issue gets this `index`.
-    """
+    """Validate and normalize a single raw fact dictionary, returning `(Fact | None, issues)`."""
     issues: list[Issue] = []
     if not isinstance(raw, dict):
         return None, [Issue(index, IssueKind.FACT_NOT_AN_OBJECT, f"not an object: {raw!r}")]
@@ -346,8 +258,9 @@ def _verify_fact(
 
     quote = find_evidence(raw.get("evidence"), message)
     if quote is None:
-        return None, [Issue(index, IssueKind.EVIDENCE_NOT_FOUND,
-                            f"evidence not found: {raw.get('evidence')!r}")]
+        return None, [
+            Issue(index, IssueKind.EVIDENCE_NOT_FOUND, f"evidence not found: {raw.get('evidence')!r}")
+        ]
 
     raw_name = raw.get("name")
     if not isinstance(raw_name, str) or not raw_name.strip():
@@ -384,44 +297,44 @@ def _verify_fact(
             issues.append(Issue(index, IssueKind.DETAIL_RESET, f"bad experiencer: {value!r}"))
         experiencer = Experiencer.PATIENT
 
-    fact = Fact(name=name, status=status, experiencer=experiencer, evidence=quote,
-                source=Source.CHAT, turn=turn, **details)
+    fact = Fact(
+        name=name,
+        status=status,
+        experiencer=experiencer,
+        evidence=quote,
+        source=Source.CHAT,
+        turn=turn,
+        **details,
+    )
     return fact, issues
 
 
-
-
-
 def verify_extraction(raw: object, message: str, turn: int) -> Verified:
-    """Check a whole extractor output. Never raises.
-
-      - raw is not a dict           -> unusable: no facts, one NOT_AN_OBJECT issue
-      - raw["facts"] is not a list  -> unusable: no facts, one NO_FACTS_LIST issue
-      - an EMPTY list is fine: usable, no facts, no issues (a vague message
-        really can give no facts)
-      - more than MAX_FACTS facts   -> only the first MAX_FACTS are checked,
-        plus one TOO_MANY_FACTS issue (index None)
-      - each fact goes through _verify_fact; keep the facts that survive, in
-        order, and collect all issues
-      - language: _parse_enum(raw.get("language"), Language). Missing/None ->
-        None, no issue. Present but invalid -> None + a BAD_LANGUAGE issue.
-      - reporter: same with Reporter and BAD_REPORTER.
-      - usable=True once raw["facts"] is a list.
-    Facts and issues go into tuples.
-    """
+    """Validate and sanitize a complete raw extraction payload into a `Verified` result."""
     if not isinstance(raw, dict):
-        return Verified((), (Issue(None, IssueKind.NOT_AN_OBJECT, f"not an object: {raw!r}"),),
-                        False, None, None)
+        return Verified(
+            (),
+            (Issue(None, IssueKind.NOT_AN_OBJECT, f"not an object: {raw!r}"),),
+            False,
+            None,
+            None,
+        )
     raw_facts = raw.get("facts")
     if not isinstance(raw_facts, list):
-        return Verified((), (Issue(None, IssueKind.NO_FACTS_LIST, "no list of facts"),),
-                        False, None, None)
+        return Verified(
+            (),
+            (Issue(None, IssueKind.NO_FACTS_LIST, "no list of facts"),),
+            False,
+            None,
+            None,
+        )
 
     facts: list[Fact] = []
     issues: list[Issue] = []
     if len(raw_facts) > MAX_FACTS:
-        issues.append(Issue(None, IssueKind.TOO_MANY_FACTS,
-                            f"{len(raw_facts)} facts, only {MAX_FACTS} checked"))
+        issues.append(
+            Issue(None, IssueKind.TOO_MANY_FACTS, f"{len(raw_facts)} facts, only {MAX_FACTS} checked")
+        )
     for index, raw_fact in enumerate(raw_facts[:MAX_FACTS]):
         fact, fact_issues = _verify_fact(index, raw_fact, message, turn)
         if fact is not None:
@@ -436,5 +349,3 @@ def verify_extraction(raw: object, message: str, turn: int) -> Verified:
         issues.append(Issue(None, IssueKind.BAD_REPORTER, f"bad reporter: {raw.get('reporter')!r}"))
 
     return Verified(tuple(facts), tuple(issues), True, language, reporter)
-
-    

@@ -1,35 +1,29 @@
-#age, sex, chronic diseases, and the yes/no dictionary
-"""Intake (layer 1, step 5): age, sex and chronic diseases, from the buttons.
+"""Patient intake: validates, parses, and applies demographic and chronic condition data.
 
-What goes in:   an IntakeAnswers (what the three button screens produced)
-                the CaseState before intake
-What comes out: a NEW CaseState whose `patient` is filled and intake_done=True
+Inputs:
+    - `IntakeAnswers`: structured selections collected from the UI intake step
+    - Current `CaseState`
 
-This file does three things, in this order (same pattern as rules.py):
-  1. DESCRIBE and VALIDATE the answers (IntakeAnswers)
-  2. PARSE a typed age (parse_age)                  <-- YOUR PART
-  3. APPLY the answers to a state (apply_intake,
-     intake_needed)                                 <-- YOUR PART
+Output:
+    - A new `CaseState` with `patient` metadata populated and `intake_done=True`
 
-It does NOT draw buttons or phrase texts (that is the interface and the fixed
-texts, later) and it does NOT touch the facts or the level.
+This module defines and validates intake data, parses free-text age input, and applies
+pure state transitions without coupling to UI rendering, rule matching, or decision logic.
 
-Decisions behind this file
---------------------------
-1. The three button screens are collected by the interface and handed over
-   ONCE, as one IntakeAnswers. The core never has "half an intake".
-2. MISSING IS NOT NEGATIVE, again:
-     age is None                   -> "I don't know"
-     chronic_conditions is None    -> "I don't know"
-     chronic_conditions == []      -> the patient said "none"
-     sex UNKNOWN                   -> "prefer not to say" or "I don't know"
-   "I don't know" is stored as unknown. It is NEVER an error.
-3. The "other" button: the free text is kept for humans (the explanation, a
-   clinician). NO rule reads it. If it is the only thing chosen, the list of
-   known conditions is [] (none of the closed list).
-4. Intake describes the PATIENT, not the person typing.
-5. CaseState needs one new field, so the pipeline can tell that intake already
-   happened:   intake_done: bool = False      (see the schema change).
+Design decisions:
+1. Atomic submission: the UI collects age, sex, and chronic conditions together and hands
+   them over once as a single `IntakeAnswers` payload (no partial intake states).
+2. Explicit unknown vs. negative semantics:
+     - `age is None`                -> "I don't know"
+     - `chronic_conditions is None` -> "I don't know"
+     - `chronic_conditions == []`   -> explicit "none"
+     - `sex == Sex.UNKNOWN`         -> "prefer not to say" or "I don't know"
+   Unknown answers are valid clinical states, never validation errors.
+3. Unstructured "other" conditions: free text is preserved for human/clinician review and
+   is never evaluated by deterministic rules. If only "other" is selected,
+   `chronic_conditions` is stored as `[]`.
+4. Patient-scoped: intake attributes always describe the patient, independent of who is
+   operating the chat.
 """
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -40,25 +34,24 @@ MAX_OTHER_TEXT_LENGTH = 200
 
 
 # --------------------------------------------------------------------------
-# 1. The answers (complete: same style as the models you already know)
+# 1. Intake schema and validation
 # --------------------------------------------------------------------------
 
 class IntakeAnswers(BaseModel):
-    """What the three button screens produced. Everything defaults to unknown."""
+    """Structured intake responses collected from the user interface."""
     model_config = ConfigDict(extra="forbid")
 
-    age: int | None = Field(default=None, ge=0, le=120)      # None = "I don't know"
-    sex: Sex = Sex.UNKNOWN                                    # "prefer not to say" -> UNKNOWN
-    # None = "I don't know", [] = "none", otherwise the chosen conditions
+    age: int | None = Field(default=None, ge=0, le=120)
+    sex: Sex = Sex.UNKNOWN
     chronic_conditions: list[ChronicCondition] | None = None
-    other_conditions_text: str | None = None                  # the "other" button
+    other_conditions_text: str | None = None
 
     @field_validator("chronic_conditions")
     @classmethod
     def _no_duplicates(cls, value):
         if value is None:
             return None
-        return list(dict.fromkeys(value))     # removes repeats, keeps the order
+        return list(dict.fromkeys(value))
 
     @field_validator("other_conditions_text")
     @classmethod
@@ -74,25 +67,15 @@ class IntakeAnswers(BaseModel):
 
 
 # --------------------------------------------------------------------------
-# 2. Typed age   <-- YOUR PART
+# 2. Age parsing
 # --------------------------------------------------------------------------
 
 def parse_age(raw: str | None) -> int | None:
-    """Turn what the patient typed into an age, or None. NEVER raises.
+    """Parse a raw age string into a valid integer (`0..120`), or return `None`.
 
-    Rules:
-      - Surrounding spaces are ignored: " 34 " -> 34.
-      - Only a whole number from 0 to 120 is accepted.
-      - Arabic-Indic digits work too: "٣٤" -> 34.
-      - Anything else is "unknown": None. That includes "", "abc", "-5",
-        "12.5", "34 ans", "121" and None itself. (Strict on purpose: the
-        interface should offer a numeric field.)
-
-    Hints:
-      - str.isdecimal() is True for "34" and for "٣٤", and False for "-5" and
-        "12.5". (str.isdigit() also accepts characters like "²" that int()
-        cannot read: avoid it.)
-      - int("٣٤") works in Python.
+    Accepts Western and Arabic-Indic digits (e.g., `"34"`, `"٣٤"`), ignoring surrounding
+    whitespace. Rejects decimals, negative numbers, units, and out-of-range values
+    without raising exceptions.
     """
     if raw is None:
         return None
@@ -101,53 +84,40 @@ def parse_age(raw: str | None) -> int | None:
         return None
     age = int(text)
     return age if 0 <= age <= 120 else None
-    
 
 
 # --------------------------------------------------------------------------
-# 3. Applying the answers   <-- YOUR PART
-#    Pure functions: never modify the arguments.
+# 3. State transitions
 # --------------------------------------------------------------------------
 
 def apply_intake(state: CaseState, answers: IntakeAnswers) -> CaseState:
-    """Return a NEW state with the patient fields filled and intake_done=True.
+    """Return a new `CaseState` with patient intake fields populated and `intake_done=True`.
 
-    Must:
-      - set patient.age, sex, chronic_conditions and other_conditions_text from
-        the answers;
-      - KEEP everything else: patient.reporter, the facts, turn_count,
-        pending_question, asked_questions, language;
-      - not share the answers' list with the state (copy it), so changing the
-        answers later cannot change the case;
-      - leave the `state` argument untouched;
-      - overwrite a previous intake if there was one (a patient may correct
-        their age).
-
-    Hints:
-      - state.patient.model_copy(update={...}) builds a new PatientInfo.
-      - state.model_copy(deep=True, update={...}) builds a new CaseState.
-      - chronic_conditions can be None: only copy with list(...) when it is a list.
+    Preserves all existing conversation state (`facts`, `turn_count`, `pending_question`,
+    `asked_questions`, `language`, `patient.reporter`) and copies `chronic_conditions`
+    defensively to avoid shared mutable references.
     """
-    new_patient = state.patient.model_copy(update={
-        "age": answers.age,
-        "sex": answers.sex,
-        "chronic_conditions": list(answers.chronic_conditions) if answers.chronic_conditions is not None else None,
-        "other_conditions_text": answers.other_conditions_text
-    })
-    new_state = state.model_copy(deep=True, update={
-        "patient": new_patient,
-        "intake_done": True
-    })
-    return new_state
+    new_patient = state.patient.model_copy(
+        update={
+            "age": answers.age,
+            "sex": answers.sex,
+            "chronic_conditions": (
+                list(answers.chronic_conditions)
+                if answers.chronic_conditions is not None
+                else None
+            ),
+            "other_conditions_text": answers.other_conditions_text,
+        }
+    )
+    return state.model_copy(
+        deep=True,
+        update={
+            "patient": new_patient,
+            "intake_done": True,
+        },
+    )
 
 
 def intake_needed(state: CaseState, emergency: bool) -> bool:
-    """Should the interface show the intake buttons now?
-
-    No if intake is already done, or if the first message was already an
-    emergency (README: "intake is skipped"). Yes otherwise.
-
-    `emergency` is True when the decision is a final EMERGENCY. (Passed as a
-    plain bool, so this file does not need to import decision.py.)
-    """
+    """Return True if intake should be prompted (skipped when already done or on immediate emergency)."""
     return not (state.intake_done or emergency)
