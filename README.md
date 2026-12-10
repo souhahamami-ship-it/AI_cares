@@ -51,6 +51,7 @@ Patient Message (EN / FR / AR / Darija)
 │  5. Explanation Builder   │ ──► Localized explanation quoting the patient's own words
 └───────────────────────────┘
 ```
+```text
 pipline /role
 ├── data/
 │   ├── rules.json            # Deterministic clinical red-flag and urgency rules
@@ -78,7 +79,7 @@ pipline /role
 │   ├── webapp.py             # Hardened FastAPI web server with in-memory session store
 │   └── web/                  # Static frontend (`index.html`, `app.js`, `style.css`)
 └── tests/                    # 1,020+ unit, integration, guardrail, and adversarial tests
-
+```
 ## Prerequisites
 Python 3.11+
 
